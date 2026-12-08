@@ -1,0 +1,129 @@
+# Setup guide
+
+This guide runs the GPS jamming MCP app on your own machine, points it at live data, and connects it to Claude.
+
+## 1. What runs where
+
+```
+public ADS-B API (adsb.fi / adsb.lol / airplanes.live)
+        │  raw aircraft positions with NACp
+        ▼
+feed/adsb.mjs        builds the daily H3 jamming index, serves /v1/*   (port 8787)
+        │
+cli/gpsjam-pp-cli    printed by cli-printing-press; sync + analytics in SQLite
+        │
+app/  (mcp-use)      MCP tools, map views, events, skills               (port 3000/mcp)
+        │
+Claude Code / Claude Desktop / claude.ai / ChatGPT
+```
+
+`feed/server.mjs` is the synthetic demo feed. You can use it in place of `adsb.mjs` whenever you want predictable data.
+
+## 2. Quick start with Docker
+
+Prerequisite: Docker with Compose v2.
+
+```bash
+git clone https://github.com/momenrashad/gpsjam-mcp-app && cd gpsjam-mcp-app
+cp .env.example .env          # optional: tokens, Slack webhook, areas
+
+docker compose up --build                     # synthetic demo data
+FEED_MODE=adsb docker compose up --build      # live data from adsb.fi (non-commercial)
+```
+
+The MCP endpoint is at `http://localhost:3000/mcp`. Data is kept in the `feed-data` and `app-data` volumes.
+
+With live data, the first useful picture takes a few sweeps (5 minutes each by default), and the history fills in day by day. New-hotspot alerts start once 7 days of history exist. Until then, only watched-area alerts fire.
+
+## 3. Without Docker
+
+Prerequisites: Go 1.26+, Node 22.22+, Python 3 (only needed for the tests).
+
+```bash
+./scripts.sh build
+./scripts.sh feed          # terminal 1: synthetic feed  (or: ./scripts.sh feed-live)
+./scripts.sh app           # terminal 2: MCP server on http://localhost:3000/mcp
+```
+
+Settings for the live feed (`feed/adsb.mjs`), all optional:
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `ADSB_SOURCE` | `adsbfi` | `adsbfi`, `adsblol` or `airplaneslive` |
+| `ADSB_URL_TEMPLATE` | none | Any readsb-style API, e.g. a paid one: `https://host/v2/point/{lat}/{lon}/{dist}` |
+| `ADSB_HEADERS` | none | Extra headers as JSON, e.g. `{"api-auth":"KEY"}` |
+| `ADSB_AREAS` | `baltic,nordic,black-sea,east-med,middle-east` | Region ids, or bboxes `minLon,minLat,maxLon,maxLat;...` |
+| `ADSB_RADIUS_NM` | `250` | Query radius (adsb.fi caps it at 250 NM) |
+| `ADSB_RATE_MS` | `1100` | Gap between requests (the public APIs allow about 1 request per second) |
+| `ADSB_SWEEP_EVERY_S` | `300` | How often to sweep all areas |
+| `H3_RES` | `4` | Hex size (res 4 is about 1,770 km², like gpsjam.org) |
+| `NACP_BAD_BELOW` | `8` | An aircraft is "bad" in a hex if any report there had NACp below this |
+| `COUNT_LOST_POSITION` | `1` | Count aircraft that lost position (typical under jamming) at their last position |
+| `INCLUDE_TODAY` | `1` | Serve today's partial day, for near-real-time alerts |
+| `RETENTION_DAYS` | `60` | Days kept in `data/adsb.sqlite` |
+
+App settings are listed in the [README](../README.md#configuration-app).
+
+## 4. Connect Claude
+
+**Claude Code**
+```bash
+claude mcp add --transport http gpsjam http://localhost:3000/mcp
+# with GPSJAM_MCP_TOKEN set:
+claude mcp add --transport http gpsjam http://localhost:3000/mcp --header "Authorization: Bearer $GPSJAM_MCP_TOKEN"
+```
+To use the skills as Claude Code skills as well: `cp -r app/skills/* ~/.claude/skills/`.
+
+**claude.ai and Claude Desktop (custom connector, shows the map views)**
+These need a public HTTPS URL. For testing:
+```bash
+cd app && npm start -- --tunnel     # prints a public https://… URL
+```
+In Claude, go to Settings → Connectors → Add custom connector and paste `<tunnel-url>/mcp`. Custom connectors can't send a static bearer token, so leave `GPSJAM_MCP_TOKEN` unset while you test and stop the tunnel when you're done. For a long-running setup, deploy behind HTTPS and add an mcp-use OAuth provider (see `app/index.ts`).
+
+Things to ask Claude once it's connected:
+- "Show me where GPS jamming is now in the Baltic." (map)
+- "What changed this week over the eastern Mediterranean?" (trend chart)
+- "Check route EFHK, EVRA, EPWA for jamming." (route map)
+- "Watch 150 km around Helsinki and alert me above 10%." (watch)
+- "Give me today's jamming brief." (skill)
+
+## 5. Alerts
+
+The scheduler syncs and checks every `GPSJAM_SYNC_INTERVAL_MIN` minutes. New events go to:
+- **Slack**: set `GPSJAM_SLACK_WEBHOOK_URL` to an incoming-webhook URL.
+- **Any HTTP endpoint**: set `GPSJAM_WEBHOOK_URLS`. Add `GPSJAM_WEBHOOK_SECRET` to sign the requests (`X-Gpsjam-Signature: sha256=HMAC(secret, timestamp + "." + body)`).
+- **MCP Events subscribers**: clients that support the Events extension subscribe with `events/subscribe` (webhook) or `events/poll`.
+- **Polling**: agents can call `jam_events_since`.
+
+## 6. API discovery and reprinting with cli-printing-press
+
+The data layer is printed, not hand-written, so you can re-run discovery against the real APIs and reprint.
+
+**a. Explore the raw ADS-B API.** You need Claude Code with the Printing Press skills installed (`curl -fsSL https://raw.githubusercontent.com/mvanhorn/cli-printing-press/main/scripts/install.sh | bash`):
+```text
+/printing-press https://opendata.adsb.fi
+```
+This discovers the real endpoints and prints `adsbfi-pp-cli` and `adsbfi-pp-mcp`, with sync and SQLite. Use it to check what the live API returns, for example the fields `nac_p`, `nic` and `lastPosition` that `feed/adsb.mjs` reads. If discovery shows different field names or limits, change `classify()` and the defaults at the top of `feed/adsb.mjs`.
+
+**b. Reprint the jamming CLI** after you change `spec/gpsjam-openapi.yaml` (or update Printing Press):
+```bash
+cli-printing-press generate --spec spec/gpsjam-openapi.yaml --name gpsjam --output cli --force --validate=false
+cd cli && go build -o bin/ ./cmd/... && go test ./...
+```
+`--force` merges the new output and keeps hand-written files. These files are kept: `internal/cli/jam_commands.go`, `internal/cli/jam_store.go`, `internal/cli/jam_commands_test.go` and `internal/store/extras.go`. The MCP server only calls CLI commands, so it keeps working as long as the command names stay the same: `history-sync`, `jam-current`, `hotspots`, `trend`, `route-exposure`, `watch`, `check`, `events-since`, `status`, `regions`, `interference history get-hex`. Run `python3 tests/mcp_smoke.py` to confirm. (`--validate=false` skips govulncheck, which needs network access to vuln.go.dev. Drop it if your machine has that access.)
+
+**c. Switch to a paid jamming API** (WorldMonitor, Spire). There are two ways:
+- Write a small adapter that serves the five `/v1/*` endpoints from the vendor's data. Nothing else changes.
+- Or print from the vendor's own OpenAPI spec (`/printing-press <vendor spec URL>`), then change `jamFetchDay()` in `jam_commands.go` to read from the vendor's endpoint. The analytics, events and views stay the same.
+
+## 7. Data terms
+
+adsb.fi and adsb.lol open data are free for **non-commercial use only**. That fits your own internal use. Before delivering to a client, move to a licensed source (`ADSB_URL_TEMPLATE` plus `ADSB_HEADERS`, or a paid jamming API), get its terms in writing, and keep the "interference indicator, not proof of jamming" wording that the app shows.
+
+## 8. Troubleshooting
+
+- **The map has no tiles:** OpenFreeMap can't be reached, or your client's CSP blocked it. The view falls back to a bundled world outline and shows "simplified basemap" under the title.
+- **`no history in the local store yet`:** the first sync hasn't finished. Call `jam_sync` or wait one cycle.
+- **The live feed shows errors in `/v1/status` → `collector.last_error`:** you're probably rate-limited. Raise `ADSB_RATE_MS`, or narrow `ADSB_AREAS`.
+- **The view shows no "Synthetic data" badge:** that's expected with the live feed. The badge only appears for the demo feed.

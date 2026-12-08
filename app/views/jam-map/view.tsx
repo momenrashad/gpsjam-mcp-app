@@ -4,7 +4,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import maplibregl from "maplibre-gl";
 import "maplibre-gl/dist/maplibre-gl.css";
 import { MapboxOverlay } from "@deck.gl/mapbox";
-import { Deck, MapView, type Layer } from "@deck.gl/core";
+import { Deck, MapView, WebMercatorViewport, type Layer } from "@deck.gl/core";
 import { H3HexagonLayer } from "@deck.gl/geo-layers";
 import { GeoJsonLayer, LineLayer, ScatterplotLayer, TextLayer } from "@deck.gl/layers";
 import { feature } from "topojson-client";
@@ -26,6 +26,7 @@ interface MapData {
   hotspots?: Hotspot[];
   route?: { names: string[]; length_km: number; affected_route_pct: number; risk: string; samples: Sample[]; segments: any[]; daily: { date: string; affected_route_pct: number }[] };
   synthetic: boolean;
+  basemap_style?: string;
 }
 
 // Status palette (good / warning / critical), always paired with a text label.
@@ -74,7 +75,7 @@ function useLayers(d: MapData | undefined, selected: string | undefined, onPick:
   return useMemo(() => {
     if (!d) return [];
     const layers: Layer[] = [
-      landLayer(dark),
+      ...(d.basemap_style ? [] : [landLayer(dark)]),
       new H3HexagonLayer<Hex>({
         id: "hexes",
         data: d.hexes,
@@ -171,7 +172,7 @@ export default function JamMap() {
   useEffect(() => {
     if (!data || !container.current) return;
     const bounds = fitView(data);
-    const style = localStyle(dark);
+    const style: string | maplibregl.StyleSpecification = data.basemap_style ?? localStyle(dark);
     let map: maplibregl.Map | undefined;
     let deck: Deck<any> | undefined;
     let fellBack = false;
@@ -182,21 +183,24 @@ export default function JamMap() {
       try { map?.remove(); } catch { /* ignore */ }
       const el = container.current!;
       el.innerHTML = "";
-      const canvas = document.createElement("canvas");
-      canvas.style.width = canvas.style.height = "100%";
-      el.appendChild(canvas);
-      const cx = (bounds[0] + bounds[2]) / 2, cy = (bounds[1] + bounds[3]) / 2;
-      const zoom = Math.max(1, Math.min(7, Math.log2(360 / Math.max(bounds[2] - bounds[0], (bounds[3] - bounds[1]) * 1.6)) + 0.6));
+      el.style.background = dark ? "#14181f" : "#dfe8f1";
+      const base = data.basemap_style ? [landLayer(dark)] : [];
+      const width = el.clientWidth || 600, height = el.clientHeight || 400;
+      const fit = new WebMercatorViewport({ width, height }).fitBounds(
+        [[bounds[0], bounds[1]], [bounds[2], bounds[3]]],
+        { padding: 24 }
+      );
       deck = new Deck({
-        canvas,
+        parent: el,
+        width: "100%",
+        height: "100%",
         views: new MapView({ repeat: false }),
-        initialViewState: { longitude: cx, latitude: cy, zoom },
+        initialViewState: { longitude: fit.longitude, latitude: fit.latitude, zoom: fit.zoom },
         controller: true,
-        parameters: { clearColor: dark ? [0.08, 0.09, 0.12, 1] : [0.87, 0.91, 0.95, 1] } as any,
-        layers,
+        layers: [...base, ...layers.map((l) => l.clone({}))],
         getTooltip: tooltip,
       });
-      overlay.current = { setProps: (p: any) => deck!.setProps({ layers: p.layers ?? [] }) };
+      overlay.current = { setProps: (p: any) => deck!.setProps({ layers: [...base, ...(p.layers ?? [])] }) };
       setEngine("deck");
     };
     try {
@@ -209,6 +213,7 @@ export default function JamMap() {
         dragRotate: false,
       });
       map.addControl(new maplibregl.NavigationControl({ showCompass: false }), "top-right");
+      if (data.basemap_style) map.addControl(new maplibregl.AttributionControl({ compact: true }), "bottom-left");
       const ov = new MapboxOverlay({ interleaved: false, layers, getTooltip: tooltip });
       map.addControl(ov as unknown as maplibregl.IControl);
       overlay.current = ov;

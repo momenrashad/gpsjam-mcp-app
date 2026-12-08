@@ -96,6 +96,7 @@ const mapOutput = z.object({
     })
     .optional(),
   synthetic: z.boolean().describe("True when the data comes from the synthetic development feed"),
+  basemap_style: z.string().optional().describe("MapLibre style URL for the view's basemap"),
 });
 const trendDay = z.object({
   date: z.string(),
@@ -159,7 +160,10 @@ const readOnly = { readOnlyHint: true, destructiveHint: false, openWorldHint: fa
 // world outline; set GPSJAM_BASEMAP_STYLE to a MapLibre style URL (for example
 // https://tiles.openfreemap.org/styles/positron) and list its hosts here.
 const basemapStyle = process.env.GPSJAM_BASEMAP_STYLE ?? "";
-const basemapHosts = basemapStyle ? [new URL(basemapStyle).origin] : [];
+const basemapHosts = basemapStyle
+  ? [...new Set([new URL(basemapStyle).origin, ...(process.env.GPSJAM_BASEMAP_HOSTS ?? "").split(",").map((h) => h.trim()).filter(Boolean)])]
+  : [];
+const basemap = () => (basemapStyle ? { basemap_style: basemapStyle } : {});
 const mapView = (name: string, description: string) => ({
   name,
   description,
@@ -243,6 +247,7 @@ export const jamCurrent = server.tool(
         counts: r.counts,
         hexes: r.hexes,
         synthetic,
+        ...basemap(),
       };
       const text =
         `${r.area} on ${r.date}: ${levelSummary(r.counts)}. ${hits.length} hexes at ${min_level} or above.` +
@@ -285,6 +290,7 @@ export const jamHotspots = server.tool(
         hexes: cur.hexes,
         hotspots: hs.hotspots,
         synthetic,
+        ...basemap(),
       };
       const lines = hs.hotspots.map(
         (h: any, i: number) =>
@@ -409,6 +415,7 @@ export const routeExposure = server.tool(
           daily: r.daily ?? [],
         },
         synthetic,
+        ...basemap(),
       };
       const segs = (r.segments ?? []).map((s: any) => `km ${s.from_km}-${s.to_km} ${s.level} (max ${s.max_bad_pct}%)`);
       const text =

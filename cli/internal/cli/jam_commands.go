@@ -46,7 +46,7 @@ func newJamHistorySyncCmd(flags *rootFlags) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:         "history-sync",
 		Short:       "Pull daily interference hexes into the local store for trend, hotspot and route analysis",
-		Long:        "Fetches every day the feed has (or the last --days) that is not stored yet into the local jam_hex_day table. The latest day is always re-fetched because feeds revise it.",
+		Long:        "Fetches every day the feed has (or the last --days) that is not stored yet into the local jam_hex_day table. The last two days are always re-fetched: live feeds publish a partial current day and finish it after midnight UTC.",
 		Example:     "  gpsjam-pp-cli history-sync --days 45",
 		Args:        cobra.NoArgs,
 		Annotations: jamLocalWrite(),
@@ -94,7 +94,7 @@ func newJamHistorySyncCmd(flags *rootFlags) *cobra.Command {
 			rows.Close()
 			synced, total := []string{}, 0
 			for i, date := range all {
-				if have[date] && !force && i != len(all)-1 {
+				if have[date] && !force && i < len(all)-2 {
 					continue
 				}
 				n, err := jamFetchDay(ctx, c, db, date)
@@ -965,7 +965,7 @@ func jamRecordEvent(db *store.Store, id, name string, data map[string]any) (*jam
 func newJamCheckCmd(flags *rootFlags) *cobra.Command {
 	var dbPath string
 	var staleHours float64
-	var hotspotMinHexes int
+	var hotspotMinHexes, hotspotMinAircraft, minHistoryDays int
 	var atDate string
 	cmd := &cobra.Command{
 		Use:   "check",
@@ -1065,10 +1065,18 @@ func newJamCheckCmd(flags *rootFlags) *cobra.Command {
 				}
 			}
 
-			// New hotspots anywhere in the feed.
-			hs, err := jamComputeHotspots(db, [4]float64{-180, -90, 180, 90}, date, 10, 14, 3)
-			if err != nil {
+			// New hotspots anywhere in the feed. Skipped until there is enough
+			// history to tell new from persistent (a fresh install would
+			// otherwise call every existing hotspot new).
+			var priorDays int
+			if err := db.DB().QueryRow(`SELECT COUNT(*) FROM jam_day WHERE date < ?`, date).Scan(&priorDays); err != nil {
 				return err
+			}
+			var hs []jamHotspot
+			if priorDays >= minHistoryDays {
+				if hs, err = jamComputeHotspots(db, [4]float64{-180, -90, 180, 90}, date, hotspotMinAircraft, 14, 3); err != nil {
+					return err
+				}
 			}
 			var newOnes []jamHotspot
 			for _, h := range hs {
@@ -1088,13 +1096,19 @@ func newJamCheckCmd(flags *rootFlags) *cobra.Command {
 			if events == nil {
 				events = []*jamEvent{}
 			}
-			return jamPrint(cmd, map[string]any{"date": date, "watches_checked": len(ws), "new_events": events})
+			out := map[string]any{"date": date, "watches_checked": len(ws), "new_events": events}
+			if priorDays < minHistoryDays {
+				out["note"] = fmt.Sprintf("new-hotspot detection waits for %d days of history (have %d)", minHistoryDays, priorDays)
+			}
+			return jamPrint(cmd, out)
 		},
 	}
 	cmd.Flags().StringVar(&dbPath, "db", "", "SQLite database file path")
 	cmd.Flags().Float64Var(&staleHours, "stale-after-hours", 30, "Flag the feed as stale when the latest day ended more than this many hours ago")
 	cmd.Flags().IntVar(&hotspotMinHexes, "hotspot-min-hexes", 3, "Smallest cluster that counts as a new hotspot")
 	cmd.Flags().StringVar(&atDate, "date", "", "Evaluate this stored day instead of the latest (replay/backtest)")
+	cmd.Flags().IntVar(&hotspotMinAircraft, "hotspot-min-aircraft", 10, "Hexes need this many aircraft to count toward a new hotspot")
+	cmd.Flags().IntVar(&minHistoryDays, "min-history-days", 7, "Days of history needed before new-hotspot events fire")
 	return cmd
 }
 
