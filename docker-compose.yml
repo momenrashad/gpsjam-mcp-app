@@ -22,7 +22,7 @@ services:
     build: .
     depends_on: [feed]
     ports:
-      - "${PORT:-3000}:3000"
+      - "${BIND_ADDR:-127.0.0.1}:${PORT:-3000}:3000"
     environment:
       GPSJAM_BASE_URL: http://feed:8787
       GPSJAM_API_KEY: ${FEED_API_KEY:-}

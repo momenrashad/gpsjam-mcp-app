@@ -33,6 +33,8 @@ FEED_MODE=adsb docker compose up --build      # live data from adsb.fi (non-comm
 
 The MCP endpoint is at `http://localhost:3000/mcp`. Data is kept in the `feed-data` and `app-data` volumes.
 
+The port is bound to `127.0.0.1` by default. Docker publishes ports past host firewalls such as ufw, so exposing it is opt-in: put a reverse proxy with TLS in front, or set `BIND_ADDR=0.0.0.0` together with `GPSJAM_MCP_TOKEN`.
+
 With live data, the first useful picture takes a few sweeps (5 minutes each by default), and the history fills in day by day. New-hotspot alerts start once 7 days of history exist. Until then, only watched-area alerts fire.
 
 ## 3. Without Docker

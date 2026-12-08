@@ -119,7 +119,7 @@ func newJamHistorySyncCmd(flags *rootFlags) *cobra.Command {
 
 func jamFetchDay(ctx context.Context, c *client.Client, db *store.Store, date string) (int, error) {
 	const page = 20000
-	var hexes []jamHex
+	hexes := []jamHex{}
 	for offset := 0; ; offset += page {
 		raw, err := c.Get(ctx, "/v1/interference", map[string]string{"date": date, "limit": strconv.Itoa(page), "offset": strconv.Itoa(offset)})
 		if err != nil {
@@ -273,7 +273,7 @@ func jamComputeHotspots(db *store.Store, b [4]float64, date string, minAircraft,
 	}
 	rows.Close()
 	newCutoff := jamAddDays(date, -newWithinDays)
-	var out []jamHotspot
+	out := []jamHotspot{}
 	for _, g := range jamCluster(hot, jamLinkKm(db)) {
 		hs := jamHotspot{FirstSeen: date, BBox: [4]float64{180, 90, -180, -90}}
 		var sumLat, sumLon, sumPct float64
@@ -420,7 +420,7 @@ func jamTrendSeries(db *store.Store, b [4]float64, from, to string, minAircraft 
 		return nil, err
 	}
 	defer rows.Close()
-	var out []jamTrendDay
+	out := []jamTrendDay{}
 	for rows.Next() {
 		var d jamTrendDay
 		var bad int
@@ -698,7 +698,7 @@ func newJamRouteExposureCmd(flags *rootFlags) *cobra.Command {
 				FromLatLon   [2]float64
 				ToLatLon     [2]float64
 			}
-			var segs []map[string]any
+			segs := []map[string]any{}
 			var cur *segment
 			flush := func() {
 				if cur != nil {
@@ -723,7 +723,7 @@ func newJamRouteExposureCmd(flags *rootFlags) *cobra.Command {
 				}
 			}
 			flush()
-			var daily []map[string]any
+			daily := []map[string]any{}
 			for d := from; d <= date; d = jamAddDays(d, 1) {
 				if _, ok := byDate[d]; !ok {
 					continue
@@ -1072,13 +1072,13 @@ func newJamCheckCmd(flags *rootFlags) *cobra.Command {
 			if err := db.DB().QueryRow(`SELECT COUNT(*) FROM jam_day WHERE date < ?`, date).Scan(&priorDays); err != nil {
 				return err
 			}
-			var hs []jamHotspot
+			hs := []jamHotspot{}
 			if priorDays >= minHistoryDays {
 				if hs, err = jamComputeHotspots(db, [4]float64{-180, -90, 180, 90}, date, hotspotMinAircraft, 14, 3); err != nil {
 					return err
 				}
 			}
-			var newOnes []jamHotspot
+			newOnes := []jamHotspot{}
 			for _, h := range hs {
 				if h.Status == "new" && h.Hexes >= hotspotMinHexes && h.HighHexes > 0 {
 					newOnes = append(newOnes, h)
