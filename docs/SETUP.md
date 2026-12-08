@@ -81,7 +81,7 @@ These need a public HTTPS URL. For testing:
 ```bash
 cd app && npm start -- --tunnel     # prints a public https://… URL
 ```
-In Claude, go to Settings → Connectors → Add custom connector and paste `<tunnel-url>/mcp`. Custom connectors can't send a static bearer token, so leave `GPSJAM_MCP_TOKEN` unset while you test and stop the tunnel when you're done. For a long-running setup, deploy behind HTTPS and add an mcp-use OAuth provider (see `app/index.ts`).
+In Claude, go to Settings → Connectors → Add custom connector and paste `<tunnel-url>/mcp`. Custom connectors can't send a static bearer token, so leave `GPSJAM_MCP_TOKEN` unset while you test and stop the tunnel when you're done. For a long-running setup, use the public HTTPS setup with GitHub sign-in in [section 5](#5-public-https-with-github-sign-in).
 
 Things to ask Claude once it's connected:
 - "Show me where GPS jamming is now in the Baltic." (map)
@@ -90,7 +90,45 @@ Things to ask Claude once it's connected:
 - "Watch 150 km around Helsinki and alert me above 10%." (watch)
 - "Give me today's jamming brief." (skill)
 
-## 5. Alerts
+## 5. Public HTTPS with GitHub sign-in
+
+This puts the app on your own domain with a real certificate and a login, so claude.ai, Claude Desktop and the Claude mobile apps can use it as a custom connector. Caddy terminates HTTPS and renews the Let's Encrypt certificate itself. The app becomes its own OAuth server in front of GitHub: Claude opens a GitHub sign-in page the first time, and only the GitHub accounts you list get in.
+
+**1. DNS and firewall.** Point an A (and AAAA, if you use IPv6) record such as `jam.example.com` at the server. Open ports 80 and 443. Port 3000 stays bound to 127.0.0.1.
+
+**2. GitHub OAuth app.** On GitHub, go to Settings → Developer settings → OAuth Apps → New OAuth App.
+- Homepage URL: `https://jam.example.com`
+- Authorization callback URL: `https://jam.example.com/mcp/oauth/callback`
+
+Copy the client ID, then generate a client secret.
+
+**3. `.env`:**
+```bash
+GPSJAM_DOMAIN=jam.example.com
+ACME_EMAIL=you@example.com                 # optional, for Let's Encrypt expiry notices
+GPSJAM_GITHUB_CLIENT_ID=Ov23li...
+GPSJAM_GITHUB_CLIENT_SECRET=...
+GPSJAM_ALLOWED_GITHUB_USERS=your-github-login,colleague   # logins or numeric ids
+MCP_USE_OAUTH_SECRET=$(openssl rand -base64 32)          # paste the value; keep it stable
+FEED_MODE=adsb
+```
+`MCP_URL` defaults to `https://$GPSJAM_DOMAIN`.
+
+**4. Start:**
+```bash
+docker compose --profile https up -d --build
+curl -I https://jam.example.com/mcp        # 401 with a WWW-Authenticate header means sign-in is on
+```
+
+**5. Connect.** In Claude, go to Settings → Connectors → Add custom connector and enter `https://jam.example.com/mcp`. Claude opens a consent page on your domain, then GitHub. After that the tools and map views work. In Claude Code, `claude mcp add --transport http gpsjam https://jam.example.com/mcp` and then `/mcp` sign you in the same way.
+
+Notes:
+- Sign-ins, clients and tokens are stored encrypted in `/data/oauth.db` in the `app-data` volume, so restarts don't sign people out. Changing `MCP_USE_OAUTH_SECRET` signs everyone out.
+- To remove someone, take them off `GPSJAM_ALLOWED_GITHUB_USERS` and restart. They can't sign in again, and their access token expires within an hour.
+- With sign-in on, `GPSJAM_MCP_TOKEN` is ignored. The app refuses to start on a public `MCP_URL` with no sign-in at all, unless you set `GPSJAM_ALLOW_PUBLIC_NO_AUTH=1`.
+- Behind another proxy (nginx, Cloudflare Tunnel, Traefik) instead of Caddy: skip the profile, proxy `https://your-domain` to `127.0.0.1:3000` with response buffering off (so server-sent events stream), and set `MCP_URL=https://your-domain`.
+
+## 6. Alerts
 
 The scheduler syncs and checks every `GPSJAM_SYNC_INTERVAL_MIN` minutes. New events go to:
 - **Slack**: set `GPSJAM_SLACK_WEBHOOK_URL` to an incoming-webhook URL.
@@ -98,7 +136,7 @@ The scheduler syncs and checks every `GPSJAM_SYNC_INTERVAL_MIN` minutes. New eve
 - **MCP Events subscribers**: clients that support the Events extension subscribe with `events/subscribe` (webhook) or `events/poll`.
 - **Polling**: agents can call `jam_events_since`.
 
-## 6. API discovery and reprinting with cli-printing-press
+## 7. API discovery and reprinting with cli-printing-press
 
 The data layer is printed, not hand-written, so you can re-run discovery against the real APIs and reprint.
 
@@ -119,11 +157,11 @@ cd cli && go build -o bin/ ./cmd/... && go test ./...
 - Write a small adapter that serves the five `/v1/*` endpoints from the vendor's data. Nothing else changes.
 - Or print from the vendor's own OpenAPI spec (`/printing-press <vendor spec URL>`), then change `jamFetchDay()` in `jam_commands.go` to read from the vendor's endpoint. The analytics, events and views stay the same.
 
-## 7. Data terms
+## 8. Data terms
 
 adsb.fi and adsb.lol open data are free for **non-commercial use only**. That fits your own internal use. Before delivering to a client, move to a licensed source (`ADSB_URL_TEMPLATE` plus `ADSB_HEADERS`, or a paid jamming API), get its terms in writing, and keep the "interference indicator, not proof of jamming" wording that the app shows.
 
-## 8. Troubleshooting
+## 9. Troubleshooting
 
 - **The map has no tiles:** OpenFreeMap can't be reached, or your client's CSP blocked it. The view falls back to a bundled world outline and shows "simplified basemap" under the title.
 - **`no history in the local store yet`:** the first sync hasn't finished. Call `jam_sync` or wait one cycle.
