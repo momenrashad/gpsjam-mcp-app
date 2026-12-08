@@ -1,0 +1,10 @@
+node_modules/
+dist/
+.mcp-use/
+.gpsjam-data/
+cli/bin/
+vendor/
+tests/host/host.js
+tests/host/node_modules
+*.log
+.env
