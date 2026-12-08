@@ -1,0 +1,38 @@
+{
+  "manifest_version": "0.3",
+  "name": "gpsjam-pp-mcp",
+  "display_name": "GPS Jamming",
+  "version": "1.0.0",
+  "description": "Daily GPS/GNSS interference index on an H3 hexagon grid",
+  "author": {
+    "name": "CLI Printing Press"
+  },
+  "license": "Apache-2.0",
+  "server": {
+    "type": "binary",
+    "entry_point": "bin/gpsjam-pp-mcp",
+    "mcp_config": {
+      "command": "${__dirname}/bin/gpsjam-pp-mcp",
+      "args": [],
+      "env": {
+        "GPSJAM_API_KEY": "${user_config.gpsjam_api_key}"
+      }
+    }
+  },
+  "user_config": {
+    "gpsjam_api_key": {
+      "type": "string",
+      "title": "GPSJAM_API_KEY",
+      "description": "API key for the upstream interference feed. Not needed for the local sample server.",
+      "sensitive": true
+    }
+  },
+  "compatibility": {
+    "claude_desktop": ">=1.0.0",
+    "platforms": [
+      "darwin",
+      "linux",
+      "win32"
+    ]
+  }
+}
