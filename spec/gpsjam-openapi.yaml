@@ -11,7 +11,7 @@ info:
     aircraft, medium 2-10%, high over 10%.
 
     This is the interface the GPS jamming app codes against. The bundled
-    sample server (sample-api/) implements it with synthetic data for
+    feed in feed/ implements it with synthetic data (server.mjs) or live ADS-B (adsb.mjs) for
     development; a licensed upstream feed is wired in by pointing
     GPSJAM_BASE_URL at an adapter that serves the same shape.
 x-mcp:

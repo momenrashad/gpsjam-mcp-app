@@ -1,0 +1,19 @@
+{
+  "name": "gpsjam-feed",
+  "version": "1.0.0",
+  "description": "GPS interference feed: synthetic, CSV, or live ADS-B",
+  "scripts": {
+    "start": "node server.mjs",
+    "start:adsb": "node --no-warnings adsb.mjs"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "ISC",
+  "dependencies": {
+    "h3-js": "^4.5.0"
+  },
+  "type": "module",
+  "engines": {
+    "node": ">=22.13"
+  }
+}

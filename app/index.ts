@@ -96,6 +96,7 @@ const mapOutput = z.object({
     })
     .optional(),
   synthetic: z.boolean().describe("True when the data comes from the synthetic development feed"),
+  basemap_style: z.string().optional().describe("MapLibre style URL for the view's basemap"),
 });
 const trendDay = z.object({
   date: z.string(),
@@ -159,7 +160,10 @@ const readOnly = { readOnlyHint: true, destructiveHint: false, openWorldHint: fa
 // world outline; set GPSJAM_BASEMAP_STYLE to a MapLibre style URL (for example
 // https://tiles.openfreemap.org/styles/positron) and list its hosts here.
 const basemapStyle = process.env.GPSJAM_BASEMAP_STYLE ?? "";
-const basemapHosts = basemapStyle ? [new URL(basemapStyle).origin] : [];
+const basemapHosts = basemapStyle
+  ? [...new Set([new URL(basemapStyle).origin, ...(process.env.GPSJAM_BASEMAP_HOSTS ?? "").split(",").map((h) => h.trim()).filter(Boolean)])]
+  : [];
+const basemap = () => (basemapStyle ? { basemap_style: basemapStyle } : {});
 const mapView = (name: string, description: string) => ({
   name,
   description,
@@ -232,7 +236,7 @@ export const jamCurrent = server.tool(
       const r = await cli(["jam-current", ...flags({ region, bbox, watch, date, min_level: "low", limit: 0 })]);
       const synthetic = await isSynthetic();
       const rank = { low: 0, medium: 1, high: 2 } as const;
-      const hits = r.hexes.filter((h: any) => rank[h.level as keyof typeof rank] >= rank[min_level]);
+      const hits = (r.hexes ?? []).filter((h: any) => rank[h.level as keyof typeof rank] >= rank[min_level]);
       const top = hits.slice(0, 15).map((h: any) => `${h.h3} (${h.lat},${h.lon}) ${h.level} ${h.bad_pct}% of ${h.aircraft} aircraft`);
       const data = {
         mode: "current" as const,
@@ -241,8 +245,9 @@ export const jamCurrent = server.tool(
         date: r.date,
         bbox: r.bbox,
         counts: r.counts,
-        hexes: r.hexes,
+        hexes: (r.hexes ?? []),
         synthetic,
+        ...basemap(),
       };
       const text =
         `${r.area} on ${r.date}: ${levelSummary(r.counts)}. ${hits.length} hexes at ${min_level} or above.` +
@@ -282,10 +287,12 @@ export const jamHotspots = server.tool(
         date: hs.date,
         bbox: cur.bbox,
         counts: cur.counts,
-        hexes: cur.hexes,
+        hexes: (cur.hexes ?? []),
         hotspots: hs.hotspots,
         synthetic,
+        ...basemap(),
       };
+      hs.hotspots ??= [];
       const lines = hs.hotspots.map(
         (h: any, i: number) =>
           `${i + 1}. ${h.region || "?"} near ${h.lat},${h.lon}: ${h.status}, ${h.hexes} hexes (${h.high_hexes} high), max ${h.max_bad_pct}%, first seen ${h.first_seen}`
@@ -385,8 +392,8 @@ export const routeExposure = server.tool(
   async ({ airports, points, corridor_km, date }) => {
     try {
       const r = await cli(["route-exposure", ...flags({ airports, points, corridor_km, date })]);
-      const lats = r.samples.map((s: any) => s.lat);
-      const lons = r.samples.map((s: any) => s.lon);
+      const lats = (r.samples ?? []).map((s: any) => s.lat);
+      const lons = (r.samples ?? []).map((s: any) => s.lon);
       const pad = 3;
       const bb = [Math.min(...lons) - pad, Math.min(...lats) - pad, Math.max(...lons) + pad, Math.max(...lats) + pad];
       const cur = await cli(["jam-current", ...flags({ bbox: bb.map((v) => v.toFixed(3)).join(","), date: r.date, min_level: "low", limit: 0 })]);
@@ -398,7 +405,7 @@ export const routeExposure = server.tool(
         date: r.date,
         bbox: bb,
         counts: cur.counts,
-        hexes: cur.hexes,
+        hexes: (cur.hexes ?? []),
         route: {
           names: r.route,
           length_km: r.length_km,
@@ -409,6 +416,7 @@ export const routeExposure = server.tool(
           daily: r.daily ?? [],
         },
         synthetic,
+        ...basemap(),
       };
       const segs = (r.segments ?? []).map((s: any) => `km ${s.from_km}-${s.to_km} ${s.level} (max ${s.max_bad_pct}%)`);
       const text =
@@ -440,8 +448,8 @@ export const watchList = server.tool(
   async () => {
     try {
       const data = await watchListData();
-      const lines = data.watches.map((w: any) => `- ${w.id} "${w.name}": threshold ${w.threshold_pct}%, state ${w.state || "not checked yet"}, ${w.hexes_over} hexes over`);
-      return result(data, data.watches.length ? `Watched areas:\n${lines.join("\n")}` : "No watched areas yet. Add one with watch_add.");
+      const lines = (data.watches ?? []).map((w: any) => `- ${w.id} "${w.name}": threshold ${w.threshold_pct}%, state ${w.state || "not checked yet"}, ${w.hexes_over} hexes over`);
+      return result(data, (data.watches ?? []).length ? `Watched areas:\n${lines.join("\n")}` : "No watched areas yet. Add one with watch_add.");
     } catch (e) {
       return fail(e);
     }
@@ -511,7 +519,7 @@ export const jamEventsSince = server.tool(
   async ({ after_seq, since, name, limit }) => {
     try {
       const r = await cli(["events-since", ...flags({ after_seq, since, name, limit })]);
-      const lines = r.events.map((e: any) => `#${e.seq} ${e.name} ${e.data.watch_name ?? e.data.region ?? ""} ${e.data.date ?? e.data.latest_date ?? ""}`);
+      const lines = (r.events ?? []).map((e: any) => `#${e.seq} ${e.name} ${e.data.watch_name ?? e.data.region ?? ""} ${e.data.date ?? e.data.latest_date ?? ""}`);
       return result(r, r.count ? `${r.count} event(s):\n${lines.join("\n")}\nnext_after_seq=${r.next_after_seq}` : `No new events. next_after_seq=${r.next_after_seq}`);
     } catch (e) {
       return fail(e);
@@ -529,7 +537,7 @@ export const jamSync = server.tool(
   async () => {
     const r = await scheduler.runOnce();
     if (r.error) return fail(r.error);
-    return { content: [{ type: "text" as const, text: `Latest day ${r.latest_date}; synced ${r.synced_days.length} day(s); ${r.new_events.length} new event(s).` }] };
+    return { content: [{ type: "text" as const, text: `Latest day ${r.latest_date}; synced ${r.synced_days.length} day(s); ${(r.new_events ?? []).length} new event(s).` }] };
   }
 );
 
@@ -591,7 +599,7 @@ server.resourceTemplate(
       cli(["jam-current", "--watch", watchId, "--min-level", "medium", "--limit", "10"]),
     ]);
     const w = list.watches.find((x: any) => x.id === watchId);
-    const body = { watch: w, date: cur.date, counts: cur.counts, worst_hexes: cur.hexes, trend: { latest: trend.latest, baseline_7d: trend.baseline_7d, change_pct_vs_7d: trend.change_pct_vs_7d, direction: trend.direction_vs_7d } };
+    const body = { watch: w, date: cur.date, counts: cur.counts, worst_hexes: (cur.hexes ?? []), trend: { latest: trend.latest, baseline_7d: trend.baseline_7d, change_pct_vs_7d: trend.change_pct_vs_7d, direction: trend.direction_vs_7d } };
     return { contents: [{ uri: uri.href, mimeType: "application/json", text: JSON.stringify(body, null, 2) }] };
   }
 );

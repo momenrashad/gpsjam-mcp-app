@@ -1,0 +1,8 @@
+**/node_modules
+app/.mcp-use
+app/.gpsjam-data
+cli/bin
+vendor
+tests
+feed/data
+.git

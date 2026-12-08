@@ -2,7 +2,9 @@
 
 An MCP server for monitoring and analysing GPS/GNSS interference. Users get an interactive H3 hex map inside the chat, plus area trends, flight-route checks, watched areas with alerts (MCP Events and webhooks), and three skills served over MCP.
 
-> **Development data only.** The bundled `sample-api/` serves **synthetic** data in the shape of a daily H3 interference feed. Every tool result and view is labelled "synthetic" while it is in use. You need a licensed feed before any client delivery (see [Data](#data-and-licensing)).
+**Setup guide: [docs/SETUP.md](docs/SETUP.md)** covers Docker, live data, connecting Claude, alerts, and reprinting with cli-printing-press.
+
+There are two feeds. `feed/adsb.mjs` builds a live jamming index from public ADS-B data (adsb.fi, adsb.lol or airplanes.live; **non-commercial use only**). `feed/server.mjs` serves **synthetic** demo data, and results are labelled "synthetic" while it is in use. Move to a licensed source before any client delivery (see [Data](#data-and-licensing)).
 
 ## Architecture
 
@@ -30,7 +32,7 @@ An MCP server for monitoring and analysing GPS/GNSS interference. Users get an i
 │          jam_event                                               │
 └────────────────────────┬─────────────────────────────────────────┘
                          │ HTTP (GPSJAM_BASE_URL)
-                 sample-api/ (synthetic)  or  a licensed feed adapter
+     feed/adsb.mjs (live ADS-B → H3 index) · feed/server.mjs (synthetic/CSV)
 ```
 
 The analytics live in the Go CLI, so they are also available on the command line and through the printed Go MCP server (`gpsjam-pp-mcp`, 38 tools over stdio or HTTP) for anyone who only needs tools without views.
@@ -39,42 +41,30 @@ The analytics live in the Go CLI, so they are also available on the command line
 
 | Phase | Status | Where |
 |---|---|---|
-| 0 Decide data | **Open**: synthetic sample feed for now | `sample-api/`, `spec/gpsjam-openapi.yaml` |
+| 0 Decide data | Internal use first: live public ADS-B feed (non-commercial). A licensed feed comes later, for clients | `feed/`, `spec/gpsjam-openapi.yaml` |
 | 1 Print the base | Done | `cli/` printed with `cli-printing-press generate --spec spec/gpsjam-openapi.yaml` |
 | 2 Analytics + MCP Apps map | Done | `cli/internal/cli/jam_commands.go`, `app/index.ts`, `app/views/` |
 | 3 Events and alerts | Done: MCP Events (webhook + poll), Slack, signed webhooks, `jam_events_since` | `check` in the CLI, `app/src/events.ts`, `app/src/webhooks.ts` |
 | 4 Skills | Done: served over MCP (`skills/list`, `skill://…`), and as MCP prompts | `app/skills/` |
-| 5 Harden and deliver | Partial: bearer-token auth, Dockerfile. Still to do: OAuth, TLS and hosting choice, monitoring | `app/index.ts`, `Dockerfile` |
+| 5 Harden and deliver | Bearer-token auth, Docker Compose, setup guide. For a client: OAuth and HTTPS hosting | `app/index.ts`, `docker-compose.yml`, `docs/SETUP.md` |
 
 Change from the brief: mcp-use 2.13 now implements the MCP Events extension (webhook and poll; push streams are not supported yet) and Skills over MCP. So that protocol layer was not hand-written.
 
 ## Run it locally
 
-Needs Go 1.26+ and Node 22.22+.
-
 ```bash
-./scripts.sh build                 # builds cli/bin, installs sample-api and app deps, builds app
-./scripts.sh sample-api            # terminal 1: synthetic feed on :8787
-./scripts.sh app                   # terminal 2: MCP server on http://localhost:3000/mcp
-./scripts.sh test                  # Go tests + MCP smoke test + events end-to-end test
+docker compose up --build                   # synthetic demo
+FEED_MODE=adsb docker compose up --build    # live public ADS-B
 ```
+or without Docker: `./scripts.sh build`, then `./scripts.sh feed` (or `feed-live`) and `./scripts.sh app`. The MCP endpoint is `http://localhost:3000/mcp`. Connect Claude Code with `claude mcp add --transport http gpsjam http://localhost:3000/mcp`. For claude.ai and Claude Desktop, see [docs/SETUP.md](docs/SETUP.md#4-connect-claude).
 
-On start, the app syncs history (`history-sync`), runs `check`, and then repeats every `GPSJAM_SYNC_INTERVAL_MIN` minutes.
-
-To trigger a demo alert, run `curl -X POST localhost:8787/v1/_dev/advance`. This adds a synthetic day with a new hotspot near Crete. Then call `jam_sync` or wait for the next cycle.
-
-Connect a client:
-- **Claude Code**: `claude mcp add --transport http gpsjam http://localhost:3000/mcp`
-- **Claude (web, desktop)**: deploy it, or use `npm run dev -- --tunnel` in `app/`, then add the URL as a custom connector.
-- **Inspector**: `cd app && npm run dev` and open http://localhost:3000/inspector
-
-Claude Code skills without MCP: `cp -r app/skills/* ~/.claude/skills/`.
+To trigger a demo alert on the synthetic feed: `curl -X POST localhost:8787/v1/_dev/advance`, then call `jam_sync`.
 
 ## Configuration (app)
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `GPSJAM_BASE_URL` | `http://localhost:8787` | Feed URL (sample API or licensed adapter) |
+| `GPSJAM_BASE_URL` | `http://localhost:8787` | Feed URL (`feed/` or a licensed adapter) |
 | `GPSJAM_API_KEY` | none | Bearer key sent to the feed |
 | `GPSJAM_CLI` | `../cli/bin/gpsjam-pp-cli` | Path to the printed CLI |
 | `GPSJAM_HOME` | `app/.gpsjam-data` | CLI config, cache and SQLite store |
@@ -85,7 +75,10 @@ Claude Code skills without MCP: `cp -r app/skills/* ~/.claude/skills/`.
 | `GPSJAM_WEBHOOK_URLS` | none | Comma-separated URLs that receive raw event JSON |
 | `GPSJAM_WEBHOOK_SECRET` | none | Signs generic webhooks: `X-Gpsjam-Signature: sha256=HMAC(secret, ts + "." + body)` |
 | `GPSJAM_MCP_TOKEN` | none | When set, MCP requests need `Authorization: Bearer <token>` |
-| `GPSJAM_BASEMAP_STYLE` | none | MapLibre style URL; its origin is added to the view CSP. Without it the map uses a bundled world outline and fetches no tiles. |
+| `GPSJAM_BASEMAP_STYLE` | none (Compose: OpenFreeMap positron) | MapLibre style URL; its origin is added to the view CSP. Without it, or when tiles can't load, the map draws a bundled world outline. |
+| `GPSJAM_BASEMAP_HOSTS` | none | Extra tile, glyph or sprite hosts for the CSP, comma-separated |
+| `GPSJAM_HOTSPOT_MIN_AIRCRAFT` | `10` | Aircraft a hex needs to count toward a new-hotspot event |
+| `GPSJAM_STALE_AFTER_HOURS` | `30` | Feed-stale threshold |
 | `MCP_USE_EVENTS_INSECURE` | unset | `1` allows http:// and unauthenticated MCP Event webhooks (dev only) |
 
 ## MCP surface
@@ -106,18 +99,18 @@ Skills and prompts: `jamming-daily-brief`, `jamming-incident-triage`, `route-ris
 
 ## Data and licensing
 
-`spec/gpsjam-openapi.yaml` is the contract. Any real source needs an adapter that serves `/v1/status`, `/v1/regions`, `/v1/dates`, `/v1/interference` and `/v1/interference/{h3}/history`. Two options:
-
-- **Use your own gpsjam-style daily CSVs** (`YYYY-MM-DD-h3_<res>.csv` with `hex,count_good_aircraft,count_bad_aircraft`). Set `GPSJAM_CSV_DIR=/path` and the sample API serves them as-is. Only do this with data you are licensed to use.
-- **Use a paid feed** (WorldMonitor, Spire, or a commercial ADS-B tier). Write a small adapter to the contract, or reprint the CLI from the vendor's OpenAPI spec and keep `jam_*.go`.
-
-Free ADS-B feeds (adsb.fi, adsb.lol) are non-commercial. gpsjam.org has no published API or terms.
+`spec/gpsjam-openapi.yaml` is the contract. There are three ways to supply it:
+- **Live public ADS-B** (`feed/adsb.mjs`): sweeps adsb.fi, adsb.lol or airplanes.live at about 1 request per second, and marks an aircraft "bad" in a hex if it reported NACp < 8 there that day (the gpsjam.org method). This is fine for internal use; those feeds are **non-commercial only**.
+- **gpsjam-style CSVs** (`GPSJAM_CSV_DIR` with `feed/server.mjs`), only with data you are licensed to use.
+- **A paid source** for client delivery. Use a readsb-compatible paid API through `ADSB_URL_TEMPLATE` and `ADSB_HEADERS`, or an adapter or reprint for a jamming API such as WorldMonitor or Spire ([docs/SETUP.md §6c](docs/SETUP.md#6-api-discovery-and-reprinting-with-cli-printing-press)).
 
 ## Tests that ran
 
 - `go test ./...` in `cli/` (generated tests plus `jam_commands_test.go`).
 - `tests/mcp_smoke.py`: every tool, both resources, `skills/list` and `resources/read` on `skill://`, prompts, `events/list` and `events/poll`.
+- `tests/adsb_feed_test.py`: the live-feed adapter against a mock readsb aggregator. It checks that the jamming zone shows high hexes and nothing else does, and that per-hex history works.
+- Reprint check: `cli-printing-press generate --force` keeps `jam_*.go` and `extras.go` unchanged, and the result builds and passes the tests.
 - `tests/events_e2e.py`: a new synthetic day produces `threshold_crossed` and `new_hotspot`. The test checks the MCP webhook challenge and the v1 HMAC signature, the poll cursor, and the generic webhook signature.
 - Views were rendered in headless Chrome with `tests/host/` (a minimal MCP Apps host built on `@modelcontextprotocol/ext-apps` AppBridge), in both light and dark themes.
 
-Not tested from here: a real Claude or ChatGPT client (the sandbox has no public tunnel), the external basemap tiles, Slack itself (the Slack payload follows Slack's incoming-webhook format), and the Docker image.
+Not tested from here, because the build sandbox blocks these hosts: the real adsb.fi, adsb.lol and airplanes.live APIs, OpenFreeMap tiles (the fallback outline was tested), Docker image builds (Docker Hub rate-limited; `docker compose config` validates), a real Claude or ChatGPT client, and Slack itself.

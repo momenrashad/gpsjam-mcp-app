@@ -130,7 +130,13 @@ export class Scheduler {
         ["history-sync", "--no-cache", ...flags({ days: this.opts.days })],
         10 * 60_000
       );
-      const check = await cli<{ date: string; new_events: JamEvent[] }>(["check"]);
+      const check = await cli<{ date: string; new_events: JamEvent[] }>([
+        "check",
+        ...flags({
+          hotspot_min_aircraft: process.env.GPSJAM_HOTSPOT_MIN_AIRCRAFT,
+          stale_after_hours: process.env.GPSJAM_STALE_AFTER_HOURS,
+        }),
+      ]);
       await this.deliver(check.new_events);
       this.last = { ran_at, latest_date: sync.latest_date, synced_days: sync.synced_days, new_events: check.new_events };
       console.log(`[gpsjam] cycle ok: latest ${sync.latest_date}, synced ${sync.synced_days.length} day(s), ${check.new_events.length} new event(s)`);

@@ -8,3 +8,4 @@ tests/host/host.js
 tests/host/node_modules
 *.log
 .env
+__pycache__/

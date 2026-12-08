@@ -1,0 +1,42 @@
+# GPS jamming MCP app.
+#   docker compose up --build                      synthetic demo feed
+#   FEED_MODE=adsb docker compose up --build       live feed from public ADS-B (non-commercial)
+# MCP endpoint: http://localhost:3000/mcp
+services:
+  feed:
+    build: ./feed
+    environment:
+      FEED_MODE: ${FEED_MODE:-server}
+      FEED_API_KEY: ${FEED_API_KEY:-}
+      ADSB_SOURCE: ${ADSB_SOURCE:-adsbfi}
+      ADSB_URL_TEMPLATE: ${ADSB_URL_TEMPLATE:-}
+      ADSB_AREAS: ${ADSB_AREAS:-baltic,nordic,black-sea,east-med,middle-east}
+      ADSB_SWEEP_EVERY_S: ${ADSB_SWEEP_EVERY_S:-300}
+      H3_RES: ${H3_RES:-4}
+      GPSJAM_CSV_DIR: ${GPSJAM_CSV_DIR:-}
+    volumes:
+      - feed-data:/srv/feed/data
+    restart: unless-stopped
+
+  app:
+    build: .
+    depends_on: [feed]
+    ports:
+      - "${BIND_ADDR:-127.0.0.1}:${PORT:-3000}:3000"
+    environment:
+      GPSJAM_BASE_URL: http://feed:8787
+      GPSJAM_API_KEY: ${FEED_API_KEY:-}
+      GPSJAM_SYNC_INTERVAL_MIN: ${GPSJAM_SYNC_INTERVAL_MIN:-30}
+      GPSJAM_MCP_TOKEN: ${GPSJAM_MCP_TOKEN:-}
+      GPSJAM_SLACK_WEBHOOK_URL: ${GPSJAM_SLACK_WEBHOOK_URL:-}
+      GPSJAM_WEBHOOK_URLS: ${GPSJAM_WEBHOOK_URLS:-}
+      GPSJAM_WEBHOOK_SECRET: ${GPSJAM_WEBHOOK_SECRET:-}
+      GPSJAM_BASEMAP_STYLE: ${GPSJAM_BASEMAP_STYLE:-https://tiles.openfreemap.org/styles/positron}
+      GPSJAM_HOTSPOT_MIN_AIRCRAFT: ${GPSJAM_HOTSPOT_MIN_AIRCRAFT:-10}
+    volumes:
+      - app-data:/data
+    restart: unless-stopped
+
+volumes:
+  feed-data:
+  app-data:
