@@ -1,0 +1,8 @@
+# Root-anchored so cmd/<binary>/ source stays tracked.
+/gpsjam-pp-cli
+/gpsjam-pp-cli.exe
+/gpsjam-pp-mcp
+/gpsjam-pp-mcp.exe
+/bin/
+/build/
+/dist/

@@ -1,0 +1,28 @@
+.wm-shell {
+  --surface: #ffffff; --text: #191919; --text-2: #666666; --line: #e3e3e3; --accent: #257de0; --high: #dc3c3d; --low: #0aac23;
+  font: 13px/1.4 system-ui, -apple-system, "Segoe UI", sans-serif;
+  color: var(--text); background: var(--surface); padding: 12px;
+}
+.wm-shell.dark { --surface: #191919; --text: #efefef; --text-2: #9c9c9c; --line: #333333; --accent: #338ced; }
+.wm-error { color: var(--high); }
+.wm-head { display: flex; justify-content: space-between; align-items: center; }
+.wm-head h2 { margin: 0 0 8px; font-size: 15px; }
+.wm-badge { background: #6e3fd1; color: #fff; border-radius: 999px; padding: 2px 10px; font-size: 11px; font-weight: 600; }
+.wm-sub { color: var(--text-2); font-size: 12px; }
+.wm-table { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; }
+.wm-table th, .wm-table td { text-align: left; padding: 6px; border-bottom: 1px solid var(--line); vertical-align: top; }
+.wm-state.alert { color: var(--high); font-weight: 600; }
+.wm-state.normal { color: var(--low); }
+.wm-del { font: inherit; font-size: 12px; background: transparent; border: 1px solid var(--line); color: var(--text); border-radius: 6px; padding: 2px 8px; cursor: pointer; }
+.wm-form { margin-top: 14px; display: grid; gap: 8px; border: 1px solid var(--line); border-radius: 8px; padding: 10px; }
+.wm-form h3 { margin: 0; font-size: 13px; }
+.wm-form label { display: grid; gap: 3px; font-size: 12px; color: var(--text-2); }
+.wm-form input, .wm-form select { font: inherit; color: var(--text); background: var(--surface); border: 1px solid var(--line); border-radius: 6px; padding: 5px 8px; }
+.wm-row { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+.wm-kinds { display: flex; gap: 6px; flex-wrap: wrap; }
+.wm-kinds label { display: flex; flex-direction: row; align-items: center; gap: 4px; border: 1px solid var(--line); border-radius: 6px; padding: 3px 8px; cursor: pointer; color: var(--text); }
+.wm-kinds label.on { border-color: var(--accent); color: var(--accent); }
+.wm-kinds input { display: none; }
+.wm-form button[type="submit"] { font: inherit; font-weight: 600; background: var(--accent); color: #fff; border: 0; border-radius: 6px; padding: 7px 12px; cursor: pointer; justify-self: start; }
+.wm-form button:disabled { opacity: 0.6; cursor: default; }
+.wm-msg { margin: 0; font-size: 12px; }

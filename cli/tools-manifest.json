@@ -1,0 +1,127 @@
+{
+  "api_name": "gpsjam",
+  "base_url": "http://localhost:8787",
+  "description": "Daily GPS/GNSS interference index on an H3 hexagon grid",
+  "mcp_ready": "full",
+  "http_transport": "standard",
+  "mcp": {
+    "orchestration": "endpoint-mirror"
+  },
+  "auth": {
+    "type": "bearer_token",
+    "header": "Authorization",
+    "env_vars": [
+      "GPSJAM_API_KEY"
+    ],
+    "env_var_specs": [
+      {
+        "name": "GPSJAM_API_KEY",
+        "kind": "per_call",
+        "required": true,
+        "sensitive": true,
+        "inferred": true
+      }
+    ]
+  },
+  "required_headers": [],
+  "tools": [
+    {
+      "name": "dates_list",
+      "description": "Every UTC day the feed has data for, with the number of hexes. Returns array of DatesListItem.",
+      "method": "GET",
+      "path": "/v1/dates",
+      "params": []
+    },
+    {
+      "name": "interference_list",
+      "description": "H3 hexes with their interference level for one UTC day (latest day by default), filtered by region, bounding box, minimum level or minimum aircraft count. Optional: date, region, bbox (plus 4 more). Returns the InterferenceListResponse.",
+      "method": "GET",
+      "path": "/v1/interference",
+      "params": [
+        {
+          "name": "date",
+          "type": "string",
+          "location": "query",
+          "description": "UTC day, YYYY-MM-DD. Defaults to the latest day."
+        },
+        {
+          "name": "region",
+          "type": "string",
+          "location": "query",
+          "description": "Region id from /v1/regions, e.g. baltic"
+        },
+        {
+          "name": "bbox",
+          "type": "string",
+          "location": "query",
+          "description": "minLon,minLat,maxLon,maxLat"
+        },
+        {
+          "name": "min_level",
+          "type": "string",
+          "location": "query",
+          "description": "Only hexes at or above this level"
+        },
+        {
+          "name": "min_aircraft",
+          "type": "int",
+          "location": "query",
+          "description": "Drop hexes with fewer aircraft than this"
+        },
+        {
+          "name": "limit",
+          "type": "int",
+          "location": "query",
+          "description": "Page size (max 20000)"
+        },
+        {
+          "name": "offset",
+          "type": "int",
+          "location": "query",
+          "description": "Page offset"
+        }
+      ]
+    },
+    {
+      "name": "interference_history_get-hex",
+      "description": "Day-by-day interference for a single H3 cell between two dates. Required: h3. Optional: from, to. Returns the HistoryGetHexResponse.",
+      "method": "GET",
+      "path": "/v1/interference/{h3}/history",
+      "params": [
+        {
+          "name": "h3",
+          "type": "string",
+          "location": "path",
+          "description": "H3 cell index",
+          "required": true
+        },
+        {
+          "name": "from",
+          "type": "string",
+          "location": "query",
+          "description": "Start day, YYYY-MM-DD"
+        },
+        {
+          "name": "to",
+          "type": "string",
+          "location": "query",
+          "description": "End day, YYYY-MM-DD"
+        }
+      ]
+    },
+    {
+      "name": "regions_list",
+      "description": "Named regions with bounding boxes that can be passed as region= to the interference endpoints. Returns array of Region.",
+      "method": "GET",
+      "path": "/v1/regions",
+      "params": []
+    },
+    {
+      "name": "status_get",
+      "description": "Latest available day, refresh time, grid resolution and level thresholds. Use it to check the feed is fresh. Returns the StatusGetResponse.",
+      "method": "GET",
+      "path": "/v1/status",
+      "params": []
+    }
+  ]
+}

@@ -1,0 +1,12 @@
+import { chromium } from "/opt/node-tools/node_modules/playwright/index.mjs";
+const [tool, args, out, theme = "light"] = process.argv.slice(2);
+const browser = await chromium.launch({ executablePath: "/usr/bin/google-chrome", args: ["--use-gl=swiftshader", "--enable-unsafe-swiftshader", "--ignore-gpu-blocklist"] });
+const page = await browser.newPage({ viewport: { width: 1000, height: 700 } });
+const logs = [];
+page.on("console", (m) => logs.push(`[${m.type()}] ${m.text()}`));
+page.on("pageerror", (e) => logs.push(`[pageerror] ${e.message}`));
+await page.goto(`http://localhost:4000/?tool=${tool}&args=${encodeURIComponent(args)}&theme=${theme}`);
+await page.waitForTimeout(9000);
+await page.screenshot({ path: out });
+console.log(logs.filter((l) => !l.includes("Download the React DevTools")).slice(0, 25).join("\n"));
+await browser.close();
