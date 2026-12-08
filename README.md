@@ -56,7 +56,7 @@ Change from the brief: mcp-use 2.13 now implements the MCP Events extension (web
 docker compose up --build                   # synthetic demo
 FEED_MODE=adsb docker compose up --build    # live public ADS-B
 ```
-or without Docker: `./scripts.sh build`, then `./scripts.sh feed` (or `feed-live`) and `./scripts.sh app`. The MCP endpoint is `http://localhost:3000/mcp`. Connect Claude Code with `claude mcp add --transport http gpsjam http://localhost:3000/mcp`. For claude.ai and Claude Desktop, see [docs/SETUP.md](docs/SETUP.md#4-connect-claude).
+or without Docker: `./scripts.sh build`, then `./scripts.sh feed` (or `feed-live`) and `./scripts.sh app`. The MCP endpoint is `http://localhost:3000/mcp`. Connect Claude Code with `claude mcp add --transport http gpsjam http://localhost:3000/mcp`. For claude.ai and Claude Desktop, see [docs/SETUP.md](docs/SETUP.md#4-connect-claude). For a public HTTPS deployment with GitHub sign-in, run `docker compose --profile https up -d --build` ([docs/SETUP.md §5](docs/SETUP.md#5-public-https-with-github-sign-in)).
 
 To trigger a demo alert on the synthetic feed: `curl -X POST localhost:8787/v1/_dev/advance`, then call `jam_sync`.
 
@@ -102,7 +102,7 @@ Skills and prompts: `jamming-daily-brief`, `jamming-incident-triage`, `route-ris
 `spec/gpsjam-openapi.yaml` is the contract. There are three ways to supply it:
 - **Live public ADS-B** (`feed/adsb.mjs`): sweeps adsb.fi, adsb.lol or airplanes.live at about 1 request per second, and marks an aircraft "bad" in a hex if it reported NACp < 8 there that day (the gpsjam.org method). This is fine for internal use; those feeds are **non-commercial only**.
 - **gpsjam-style CSVs** (`GPSJAM_CSV_DIR` with `feed/server.mjs`), only with data you are licensed to use.
-- **A paid source** for client delivery. Use a readsb-compatible paid API through `ADSB_URL_TEMPLATE` and `ADSB_HEADERS`, or an adapter or reprint for a jamming API such as WorldMonitor or Spire ([docs/SETUP.md §6c](docs/SETUP.md#6-api-discovery-and-reprinting-with-cli-printing-press)).
+- **A paid source** for client delivery. Use a readsb-compatible paid API through `ADSB_URL_TEMPLATE` and `ADSB_HEADERS`, or an adapter or reprint for a jamming API such as WorldMonitor or Spire ([docs/SETUP.md §7c](docs/SETUP.md#7-api-discovery-and-reprinting-with-cli-printing-press)).
 
 ## Tests that ran
 

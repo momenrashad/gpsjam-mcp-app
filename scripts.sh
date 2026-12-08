@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Dev helper. Usage: ./scripts.sh build | feed | feed-live | app | dev | test
+# Dev helper. Usage: ./scripts.sh build | feed | feed-live | app | dev | test | test-oauth
 set -euo pipefail
 cd "$(dirname "$0")"
 case "${1:-}" in
@@ -21,5 +21,16 @@ case "${1:-}" in
     python3 tests/adsb_feed_test.py
     python3 tests/mcp_smoke.py
     python3 tests/events_e2e.py ;;
-  *) echo "usage: $0 build|feed|feed-live|app|dev|test"; exit 2 ;;
+  test-oauth)  # GitHub sign-in end to end against a mock GitHub; needs ./scripts.sh feed running and a built app
+    node tests/mock_github.mjs 9902 & gh=$!
+    home=$(mktemp -d)
+    set -m   # own process group for the app, so the trap stops npm and node together
+    (cd app && exec env PORT=3100 GPSJAM_HOME=$home GPSJAM_BASE_URL=${GPSJAM_BASE_URL:-http://localhost:8787} \
+      GPSJAM_GITHUB_CLIENT_ID=cid GPSJAM_GITHUB_CLIENT_SECRET=csec GPSJAM_GITHUB_BASE_URL=http://127.0.0.1:9902 \
+      GPSJAM_ALLOWED_GITHUB_USERS=octo MCP_URL=http://localhost:3100 MCP_USE_OAUTH_SECRET=$(openssl rand -base64 32) \
+      npm start >"$home/app.log" 2>&1) & app=$!
+    trap 'kill $gh 2>/dev/null; kill -- -$app 2>/dev/null' EXIT
+    for _ in $(seq 60); do curl -s -o /dev/null localhost:3100/mcp -X POST && break; sleep 1; done
+    APP=http://localhost:3100 python3 tests/oauth_e2e.py ;;
+  *) echo "usage: $0 build|feed|feed-live|app|dev|test|test-oauth"; exit 2 ;;
 esac

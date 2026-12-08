@@ -1,0 +1,17 @@
+# Public HTTPS in front of the app. Caddy gets and renews the Let's Encrypt certificate itself.
+# Needs: DNS A/AAAA record for GPSJAM_DOMAIN pointing at this host, ports 80 and 443 open.
+{
+	email {$ACME_EMAIL:}
+}
+
+{$GPSJAM_DOMAIN} {
+	encode zstd gzip
+	header {
+		Strict-Transport-Security "max-age=31536000"
+		-Server
+	}
+	# flush_interval -1 streams MCP server-sent events without buffering.
+	reverse_proxy app:3000 {
+		flush_interval -1
+	}
+}

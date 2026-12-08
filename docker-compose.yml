@@ -1,6 +1,7 @@
 # GPS jamming MCP app.
 #   docker compose up --build                      synthetic demo feed
 #   FEED_MODE=adsb docker compose up --build       live feed from public ADS-B (non-commercial)
+#   docker compose --profile https up -d --build   public HTTPS on GPSJAM_DOMAIN with GitHub sign-in (docs/SETUP.md section 5)
 # MCP endpoint: http://localhost:3000/mcp
 services:
   feed:
@@ -33,10 +34,35 @@ services:
       GPSJAM_WEBHOOK_SECRET: ${GPSJAM_WEBHOOK_SECRET:-}
       GPSJAM_BASEMAP_STYLE: ${GPSJAM_BASEMAP_STYLE:-https://tiles.openfreemap.org/styles/positron}
       GPSJAM_HOTSPOT_MIN_AIRCRAFT: ${GPSJAM_HOTSPOT_MIN_AIRCRAFT:-10}
+      # Public origin and GitHub sign-in (needed with the https profile).
+      MCP_URL: ${MCP_URL:-${GPSJAM_DOMAIN:+https://${GPSJAM_DOMAIN}}}
+      MCP_USE_OAUTH_SECRET: ${MCP_USE_OAUTH_SECRET:-}
+      GPSJAM_GITHUB_CLIENT_ID: ${GPSJAM_GITHUB_CLIENT_ID:-}
+      GPSJAM_GITHUB_CLIENT_SECRET: ${GPSJAM_GITHUB_CLIENT_SECRET:-}
+      GPSJAM_ALLOWED_GITHUB_USERS: ${GPSJAM_ALLOWED_GITHUB_USERS:-}
     volumes:
       - app-data:/data
+    restart: unless-stopped
+
+  caddy:
+    image: caddy:2
+    profiles: [https]
+    depends_on: [app]
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    environment:
+      GPSJAM_DOMAIN: ${GPSJAM_DOMAIN:-}
+      ACME_EMAIL: ${ACME_EMAIL:-}
+    volumes:
+      - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+      - caddy-config:/config
     restart: unless-stopped
 
 volumes:
   feed-data:
   app-data:
+  caddy-data:
+  caddy-config:

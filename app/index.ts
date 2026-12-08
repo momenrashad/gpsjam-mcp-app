@@ -3,8 +3,25 @@ import { z } from "zod";
 import { BASE_URL, cli, feedStatus, flags, regions } from "./src/cli.js";
 import { registerEvents, Scheduler } from "./src/events.js";
 import { webhookTargets } from "./src/webhooks.js";
+import { buildOAuth, oauthEnabled, type GpsjamUser } from "./src/auth.js";
 
-const server = new MCPServer({
+// Docker Compose passes unset variables as "", which mcp-use would read as a (bad) URL.
+if (!process.env.MCP_URL) delete process.env.MCP_URL;
+
+// Refuse to serve a public origin with no sign-in at all, unless explicitly allowed.
+{
+  const pub = process.env.MCP_URL && !/^https?:\/\/(localhost|127\.0\.0\.1|\[::1\])(:|\/|$)/.test(process.env.MCP_URL);
+  if (pub && !oauthEnabled() && !process.env.GPSJAM_MCP_TOKEN && process.env.GPSJAM_ALLOW_PUBLIC_NO_AUTH !== "1") {
+    throw new Error(`MCP_URL is public (${process.env.MCP_URL}) but no sign-in is configured. Set GPSJAM_GITHUB_CLIENT_ID (+ secret and GPSJAM_ALLOWED_GITHUB_USERS) or GPSJAM_MCP_TOKEN, or GPSJAM_ALLOW_PUBLIC_NO_AUTH=1.`);
+  }
+}
+
+// GitHub sign-in (OAuth) when GPSJAM_GITHUB_CLIENT_ID is set; see docs/SETUP.md "Public HTTPS".
+const oauth = oauthEnabled() ? buildOAuth() : undefined;
+
+const server = new MCPServer<GpsjamUser>({
+  // undefined when sign-in is off: mcp-use then serves without OAuth (the type only models the on case).
+  oauth: oauth as NonNullable<typeof oauth>,
   name: "gpsjam",
   title: "GPS Jamming Monitor",
   version: "0.1.0",
@@ -27,7 +44,8 @@ const server = new MCPServer({
 // View assets and the landing page stay public; only MCP requests are checked.
 // For multi-user deployments use an mcp-use OAuth provider instead.
 const mcpToken = process.env.GPSJAM_MCP_TOKEN ?? "";
-if (mcpToken) {
+if (mcpToken && oauth) console.warn("[auth] GitHub sign-in is on; GPSJAM_MCP_TOKEN is ignored");
+if (mcpToken && !oauth) {
   server.use("/mcp", async (c, next) => {
     if (c.req.method === "POST" && c.req.header("authorization") !== `Bearer ${mcpToken}`) {
       return c.json({ jsonrpc: "2.0", error: { code: -32001, message: "Unauthorized" }, id: null }, 401);
