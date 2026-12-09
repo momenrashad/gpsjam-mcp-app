@@ -17,7 +17,7 @@ There are two feeds. `feed/adsb.mjs` builds a live jamming index from public ADS
 │  • resources gpsjam://area/{id}/latest     jam-map, hotspot-map, │
 │    and gpsjam://events/recent              route-map, area-trend,│
 │  • 4 MCP Events (SEP-3415, webhook+poll)   watch-manager         │
-│  • 3 skills (SEP-2640) + prompt fallbacks  (deck.gl H3 on        │
+│  • 4 skills (SEP-2640) + prompt fallbacks  (deck.gl H3 on        │
 │  • scheduler → Slack / signed webhooks      MapLibre)            │
 └────────────────────────┬─────────────────────────────────────────┘
                          │ execFile  gpsjam-pp-cli <cmd>  (JSON)
