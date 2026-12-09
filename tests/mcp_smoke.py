@@ -117,6 +117,31 @@ r = tool("watch_add", {"name": "Vilnius airport", "airport": "VNO", "threshold":
 assert "Vilnius airport" in r["content"][0]["text"]; tool("watch_remove", {"id": "vilnius-airport"})
 ok("watch_add with an airport code")
 
+# Drawn geofences (map tools): polygon areas for the map, trend, watches and comparison.
+fence = "54,19;56,19;54,23"  # triangle over the Kaliningrad cluster, lat,lon
+r = tool("jam_current", {"polygon": fence, "window_min": 0, "min_level": "low"})
+pc = r["structuredContent"]; tri = sum(pc["counts"].values())
+r = tool("jam_current", {"bbox": "19,54,23,56", "window_min": 0, "min_level": "low"})
+box = sum(r["structuredContent"]["counts"].values())
+assert 0 < tri < box and pc["request"]["polygon"] == fence and pc["area"].startswith("drawn area"), (tri, box, pc["request"])
+ok(f"jam_current polygon: {tri} hexes inside the triangle vs {box} in its bbox")
+r = tool("jam_trend", {"polygon": fence, "days": 7})
+assert r["structuredContent"]["area"].startswith("drawn area") and r["structuredContent"]["series"], r["structuredContent"]
+ok("jam_trend polygon: " + r["content"][0]["text"].splitlines()[0][:120])
+r = tool("watch_add", {"name": "Kaliningrad fence", "polygon": fence, "threshold": 10, "min_hexes": 1})
+assert "geofence of 3 points" in r["content"][0]["text"], r
+w = [x for x in tool("watch_list_data")["structuredContent"]["watches"] if x["id"] == "kaliningrad-fence"][0]
+assert w["polygon"] == [[19, 54], [19, 56], [23, 54]] and w["bbox"] == [19, 54, 23, 56], w
+r = tool("area_compare", {"areas": [{"label": "Fence", "watch": "kaliningrad-fence"}, {"label": "Box", "bbox": "19,54,23,56"}], "days": 14})
+a = r["structuredContent"]["areas"]
+assert len(a) == 2 and a[0]["series"] and a[0]["latest"]["hexes"] < a[1]["latest"]["hexes"], a
+assert tools["area_compare"]["_meta"]["ui"]["visibility"] == ["app"]
+tool("watch_remove", {"id": "kaliningrad-fence"})
+ok("watch_add polygon geofence, watch_list_data polygon, area_compare (app-only): " + r["content"][0]["text"].replace("\n", " | "))
+r = rpc("tools/call", {"name": "watch_add", "arguments": {"name": "bad", "polygon": "54,19;56,19"}})
+assert r.get("isError") and "3 points" in r["content"][0]["text"], r
+ok("watch_add rejects a 2-point polygon")
+
 r = tool("jam_history", {"region": "east-med", "from": "2026-12-01"})
 ok("jam_history: " + r["content"][0]["text"][:120])
 r = tool("watch_add", {"name": "Cyprus FIR", "bbox": "31,33,36,36.5", "threshold": 10})

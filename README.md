@@ -93,13 +93,27 @@ To trigger a demo alert on the synthetic feed: `curl -X POST localhost:8787/v1/_
 
 `jam_current` and `jam_hotspots` show the live window (the last 15 minutes) by default, with a "Last 15 min / Today" switch in the map that reloads every minute while live. `window_min: 0` gives the whole UTC day so far, and `date` gives a past day. Trends, history and route checks stay daily.
 
-Tools: `jam_status`, `jam_current` (map), `jam_hotspots` (map), `jam_trend` (chart), `jam_history`, `route_exposure` (map), `airport_status` (map), `flight_check` (map), `spoofing_vs_jamming` (map), `source_estimate` (map), `jam_pattern` (map), `area_context`, `jam_forecast` (map), `route_forecast` (map), `watch_add`, `watch_list` (manager view), `watch_remove`, `jam_events_since`, `jam_sync`. App-only tools: `hex_history`, `watch_list_data`, `map_refresh`.
+Tools: `jam_status`, `jam_current` (map), `jam_hotspots` (map), `jam_trend` (chart), `jam_history`, `route_exposure` (map), `airport_status` (map), `flight_check` (map), `spoofing_vs_jamming` (map), `source_estimate` (map), `jam_pattern` (map), `area_context`, `jam_forecast` (map), `route_forecast` (map), `watch_add`, `watch_list` (manager view), `watch_remove`, `jam_events_since`, `jam_sync`. App-only tools: `hex_history`, `watch_list_data`, `map_refresh`, `area_compare`. View tools (registered by an open map, callable by the model): `map_draw_area`, `map_get_drawings`.
 
 Events: `jamming.threshold_crossed`, `jamming.cleared`, `forecast.risk_rising` (filter `watch_id`), `jamming.new_hotspot` (filter `region`), `data.feed_stale`.
 
 Resources: `gpsjam://area/{id}/latest`, `gpsjam://events/recent`, `skill://<name>/SKILL.md`.
 
 Skills and prompts: `jamming-daily-brief`, `jamming-incident-triage`, `route-risk-check`, `preflight-briefing`, `jamming-cause-analysis`, `jamming-forecast`.
+
+### Map tools: geofences, measuring, pins and comparison
+
+Every map view (`jam_current`, hotspots, route, airport, flight, forecast and the cause maps) has a toolbar:
+
+- **Polygon, Box, Circle** draw an area (a geofence). Each area gets a card with its size, its hexes by level, the share of bad aircraft and the worst hex, counted from the hexes loaded in the map (a hex counts when its centre is inside). **Watch this area** saves it as a watched area with its exact polygon (`watch_add polygon=...`), so alerts and `jamming.threshold_crossed` use the shape, not its bounding box.
+- **Compare**: with two or more areas the panel shows them side by side, and **Compare last 30 days** plots each area's daily share of affected hexes (`area_compare`, app-only).
+- **Measure** draws great-circle legs with distance and bearing, the total, and the share of the path over medium/high hexes. **Full route check** runs `route_exposure` on the measured points (30 km corridor, last 7 days). km and NM switch.
+- **Pin** checks a point: the level of the hex under it, the nearest medium/high hex with distance and bearing, and the distance from the previous pin.
+- **Watches** shows the watched areas on the map (red when in alert).
+- **Ask about these** sends the drawings to the chat as a message, and the drawings are also kept in the model context, so "is my area getting worse?" works without pasting coordinates. **Copy GeoJSON** exports areas, path and pins. **Full screen** where the host allows it.
+- The model can draw on an open map (`map_draw_area` with a polygon or centre and radius) and read what the user drew (`map_get_drawings`).
+
+`jam_current` and `jam_trend` also take `polygon='lat,lon;lat,lon;...'` (CLI `--polygon`), and the map opened with a polygon starts with it drawn. Keyboard: Enter finishes a polygon or path, Backspace removes the last point, Esc cancels. Polygons that cross the antimeridian are not supported.
 
 ### Airport status, flight check and pre-flight briefing
 
@@ -147,5 +161,6 @@ The feed now also keeps an hourly per-hex table for `RETENTION_DAYS` and serves 
 - Reprint check: `cli-printing-press generate --force` keeps `jam_*.go` and `extras.go` unchanged, and the result builds and passes the tests.
 - `tests/events_e2e.py`: a new synthetic day produces `threshold_crossed` and `new_hotspot`, and a watch with a high threshold over steady jamming produces `forecast.risk_rising`. The test checks the MCP webhook challenge and the v1 HMAC signature, the poll cursor, and the generic webhook signature.
 - Views were rendered in headless Chrome with `tests/host/` (a minimal MCP Apps host built on `@modelcontextprotocol/ext-apps` AppBridge), in both light and dark themes.
+- `tests/host/map_tools.mjs` drives the map tools in that host: draws a box, a polygon and a circle, compares them over 30 days, measures a path, drops pins, saves a geofence watch, and checks the model context, the follow-up message, both view tools and the route check (build `host.js` from `host.ts` first, for example with `rolldown host.ts --file host.js --format esm`).
 
 Not tested from here, because the build sandbox blocks these hosts: the real adsb.fi, adsb.lol and airplanes.live APIs, OpenFreeMap tiles (the fallback outline was tested), Docker image builds (Docker Hub rate-limited; `docker compose config` validates), a real Claude or ChatGPT client, and Slack itself.

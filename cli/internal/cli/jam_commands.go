@@ -171,7 +171,7 @@ func jamFetchDay(ctx context.Context, c *client.Client, db *store.Store, date st
 // ---------------------------------------------------------------- current
 
 func newJamCurrentCmd(flags *rootFlags) *cobra.Command {
-	var dbPath, region, bbox, watch, minLevel, date string
+	var dbPath, region, bbox, watch, minLevel, date, polygon string
 	var minAircraft, limit, windowMin int
 	cmd := &cobra.Command{
 		Use:         "jam-current",
@@ -187,7 +187,7 @@ func newJamCurrentCmd(flags *rootFlags) *cobra.Command {
 				return err
 			}
 			defer db.Close()
-			b, label, err := jamResolveArea(ctx, flags, db, region, bbox, watch)
+			b, label, poly, err := jamResolveShape(ctx, flags, db, region, bbox, watch, polygon)
 			if err != nil {
 				return err
 			}
@@ -211,6 +211,7 @@ func newJamCurrentCmd(flags *rootFlags) *cobra.Command {
 					return err
 				}
 			}
+			hexes = jamClipPolygon(hexes, poly)
 			if _, ok := jamLevelRank[minLevel]; !ok {
 				return usageErr(fmt.Errorf("--min-level must be low, medium or high"))
 			}
@@ -228,6 +229,9 @@ func newJamCurrentCmd(flags *rootFlags) *cobra.Command {
 				out = out[:limit]
 			}
 			res := map[string]any{"area": label, "bbox": b, "date": date, "counts": counts, "total": total, "returned": len(out), "hexes": out, "min_aircraft": minAircraft}
+			if poly != nil {
+				res["polygon"] = poly
+			}
 			if live != nil {
 				for k, v := range jamLiveFields(live) {
 					res[k] = v
@@ -240,6 +244,7 @@ func newJamCurrentCmd(flags *rootFlags) *cobra.Command {
 	cmd.Flags().StringVar(&region, "region", "", "Region id (see 'regions')")
 	cmd.Flags().StringVar(&bbox, "bbox", "", "minLon,minLat,maxLon,maxLat")
 	cmd.Flags().StringVar(&watch, "watch", "", "Watched area id")
+	cmd.Flags().StringVar(&polygon, "polygon", "", "Drawn area as 'lat,lon;lat,lon;...' (hex centres inside count)")
 	cmd.Flags().StringVar(&minLevel, "min-level", "medium", "low, medium or high")
 	cmd.Flags().StringVar(&date, "date", "", "Day YYYY-MM-DD (default latest stored)")
 	cmd.Flags().IntVar(&minAircraft, "min-aircraft", 5, "Ignore hexes with fewer aircraft (reduces false positives); live default 3")
@@ -499,7 +504,7 @@ func jamMean(xs []jamTrendDay, f func(jamTrendDay) float64) float64 {
 }
 
 func newJamTrendCmd(flags *rootFlags) *cobra.Command {
-	var dbPath, region, bbox, watch, date string
+	var dbPath, region, bbox, watch, date, polygon string
 	var days, minAircraft int
 	cmd := &cobra.Command{
 		Use:         "trend",
@@ -515,7 +520,7 @@ func newJamTrendCmd(flags *rootFlags) *cobra.Command {
 				return err
 			}
 			defer db.Close()
-			b, label, err := jamResolveArea(ctx, flags, db, region, bbox, watch)
+			b, label, poly, err := jamResolveShape(ctx, flags, db, region, bbox, watch, polygon)
 			if err != nil {
 				return err
 			}
@@ -528,7 +533,7 @@ func newJamTrendCmd(flags *rootFlags) *cobra.Command {
 			if win < 31 {
 				win = 31
 			}
-			series, err := jamTrendSeries(db, b, jamAddDays(date, -win), date, minAircraft)
+			series, err := jamTrendSeriesShape(db, b, poly, jamAddDays(date, -win), date, minAircraft)
 			if err != nil {
 				return err
 			}
@@ -579,6 +584,7 @@ func newJamTrendCmd(flags *rootFlags) *cobra.Command {
 	cmd.Flags().StringVar(&region, "region", "", "Region id")
 	cmd.Flags().StringVar(&bbox, "bbox", "", "minLon,minLat,maxLon,maxLat")
 	cmd.Flags().StringVar(&watch, "watch", "", "Watched area id")
+	cmd.Flags().StringVar(&polygon, "polygon", "", "Drawn area as 'lat,lon;lat,lon;...'")
 	cmd.Flags().StringVar(&date, "date", "", "End day YYYY-MM-DD (default latest stored)")
 	cmd.Flags().IntVar(&days, "days", 30, "Days of series to return")
 	cmd.Flags().IntVar(&minAircraft, "min-aircraft", 5, "Ignore hexes with fewer aircraft")
@@ -810,23 +816,24 @@ func newJamRouteExposureCmd(flags *rootFlags) *cobra.Command {
 // ---------------------------------------------------------------- watches
 
 type jamWatch struct {
-	ID           string     `json:"id"`
-	Name         string     `json:"name"`
-	BBox         [4]float64 `json:"bbox"`
-	ThresholdPct float64    `json:"threshold_pct"`
-	MinAircraft  int        `json:"min_aircraft"`
-	MinHexes     int        `json:"min_hexes"`
-	CreatedAt    string     `json:"created_at"`
-	State        string     `json:"state,omitempty"`
-	LastDate     string     `json:"last_date,omitempty"`
-	HexesOver    int        `json:"hexes_over"`
-	AreaBadPct   float64    `json:"area_bad_pct"`
+	ID           string       `json:"id"`
+	Name         string       `json:"name"`
+	BBox         [4]float64   `json:"bbox"`
+	Polygon      [][2]float64 `json:"polygon,omitempty"` // [lon,lat] ring when drawn as a geofence
+	ThresholdPct float64      `json:"threshold_pct"`
+	MinAircraft  int          `json:"min_aircraft"`
+	MinHexes     int          `json:"min_hexes"`
+	CreatedAt    string       `json:"created_at"`
+	State        string       `json:"state,omitempty"`
+	LastDate     string       `json:"last_date,omitempty"`
+	HexesOver    int          `json:"hexes_over"`
+	AreaBadPct   float64      `json:"area_bad_pct"`
 }
 
 func jamListWatches(db *store.Store) ([]jamWatch, error) {
 	rows, err := db.DB().Query(`SELECT w.id, w.name, w.bbox, w.threshold_pct, w.min_aircraft, w.min_hexes, w.created_at,
-		COALESCE(s.state,''), COALESCE(s.last_date,''), COALESCE(s.hexes_over,0), COALESCE(s.area_bad_pct,0)
-		FROM jam_watch w LEFT JOIN jam_watch_state s ON s.watch_id = w.id ORDER BY w.created_at`)
+		COALESCE(s.state,''), COALESCE(s.last_date,''), COALESCE(s.hexes_over,0), COALESCE(s.area_bad_pct,0), COALESCE(g.polygon,'')
+		FROM jam_watch w LEFT JOIN jam_watch_state s ON s.watch_id = w.id LEFT JOIN jam_watch_shape g ON g.watch_id = w.id ORDER BY w.created_at`)
 	if err != nil {
 		return nil, err
 	}
@@ -834,11 +841,14 @@ func jamListWatches(db *store.Store) ([]jamWatch, error) {
 	out := []jamWatch{}
 	for rows.Next() {
 		var w jamWatch
-		var bb string
-		if err := rows.Scan(&w.ID, &w.Name, &bb, &w.ThresholdPct, &w.MinAircraft, &w.MinHexes, &w.CreatedAt, &w.State, &w.LastDate, &w.HexesOver, &w.AreaBadPct); err != nil {
+		var bb, shape string
+		if err := rows.Scan(&w.ID, &w.Name, &bb, &w.ThresholdPct, &w.MinAircraft, &w.MinHexes, &w.CreatedAt, &w.State, &w.LastDate, &w.HexesOver, &w.AreaBadPct, &shape); err != nil {
 			return nil, err
 		}
 		_ = json.Unmarshal([]byte(bb), &w.BBox)
+		if shape != "" {
+			_ = json.Unmarshal([]byte(shape), &w.Polygon)
+		}
 		out = append(out, w)
 	}
 	return out, rows.Err()
@@ -879,7 +889,7 @@ func newJamWatchCmd(flags *rootFlags) *cobra.Command {
 	var dbPath string
 	parent.PersistentFlags().StringVar(&dbPath, "db", "", "SQLite database file path")
 
-	var name, region, bbox, center, airport string
+	var name, region, bbox, center, airport, polygon string
 	var radiusKm, threshold float64
 	var minAircraft, minHexes int
 	add := &cobra.Command{
@@ -899,6 +909,7 @@ func newJamWatchCmd(flags *rootFlags) *cobra.Command {
 			}
 			defer db.Close()
 			var b [4]float64
+			var poly [][2]float64
 			if airport != "" {
 				ap, ok := jamLookupAirport(airport)
 				if !ok {
@@ -910,6 +921,11 @@ func newJamWatchCmd(flags *rootFlags) *cobra.Command {
 				}
 			}
 			switch {
+			case polygon != "":
+				if poly, err = jamParsePolygon(polygon); err != nil {
+					return err
+				}
+				b = jamPolygonBBox(poly)
 			case center != "":
 				var lat, lon float64
 				if _, err := fmt.Sscanf(center, "%g,%g", &lat, &lon); err != nil {
@@ -937,6 +953,9 @@ func newJamWatchCmd(flags *rootFlags) *cobra.Command {
 				return err
 			}
 			_, _ = db.DB().ExecContext(ctx, `DELETE FROM jam_watch_state WHERE watch_id = ?`, id)
+			if err := jamSaveWatchShape(ctx, db, id, poly); err != nil {
+				return err
+			}
 			w, err := jamGetWatch(db, id)
 			if err != nil {
 				return err
@@ -947,6 +966,7 @@ func newJamWatchCmd(flags *rootFlags) *cobra.Command {
 	add.Flags().StringVar(&name, "name", "", "Display name (its slug becomes the id)")
 	add.Flags().StringVar(&region, "region", "", "Region id")
 	add.Flags().StringVar(&bbox, "bbox", "", "minLon,minLat,maxLon,maxLat")
+	add.Flags().StringVar(&polygon, "polygon", "", "Geofence as 'lat,lon;lat,lon;...' (at least 3 points)")
 	add.Flags().StringVar(&center, "center", "", "Centre as lat,lon (use with --radius-km)")
 	add.Flags().StringVar(&airport, "airport", "", "ICAO or IATA airport code as the centre (radius default 100 km)")
 	add.Flags().Float64Var(&radiusKm, "radius-km", 0, "Radius around --center")
@@ -988,6 +1008,7 @@ func newJamWatchCmd(flags *rootFlags) *cobra.Command {
 				return err
 			}
 			_, _ = db.DB().Exec(`DELETE FROM jam_watch_state WHERE watch_id = ?`, w.ID)
+			_, _ = db.DB().Exec(`DELETE FROM jam_watch_shape WHERE watch_id = ?`, w.ID)
 			if _, err := db.DB().Exec(`DELETE FROM jam_watch WHERE id = ?`, w.ID); err != nil {
 				return err
 			}
@@ -1106,13 +1127,14 @@ func newJamCheckCmd(flags *rootFlags) *cobra.Command {
 					if minAc > liveMinAircraft {
 						minAc = liveMinAircraft
 					}
-					hexes = jamFilterBBox(live.Hexes, w.BBox, minAc)
+					hexes = jamClipPolygon(jamFilterBBox(live.Hexes, w.BBox, minAc), w.Polygon)
 					if len(hexes) == 0 {
 						continue // no data is not "cleared": keep the previous state
 					}
 				} else if hexes, err = jamHexesIn(db, w.BBox, date, date, w.MinAircraft); err != nil {
 					return err
 				}
+				hexes = jamClipPolygon(hexes, w.Polygon)
 				over, ac, bad := 0, 0, 0
 				var worst jamHex
 				for _, h := range hexes {

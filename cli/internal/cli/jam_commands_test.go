@@ -76,3 +76,34 @@ func TestJamFilterBBoxAndLiveDate(t *testing.T) {
 		t.Fatalf("live date %s", w.Date())
 	}
 }
+
+func TestJamPolygonGeofence(t *testing.T) {
+	// Triangle around Riga, given as lat,lon with a repeated closing point.
+	p, err := jamParsePolygon("56,23; 58,24; 56,26; 56,23")
+	if err != nil || len(p) != 3 || p[0] != [2]float64{23, 56} {
+		t.Fatalf("parse: %v %v", p, err)
+	}
+	if !jamInPolygon(56.5, 24, p) || jamInPolygon(57.9, 23.1, p) || jamInPolygon(55, 24, p) {
+		t.Fatal("point-in-polygon")
+	}
+	if b := jamPolygonBBox(p); b != [4]float64{23, 56, 26, 58} {
+		t.Fatalf("bbox %v", b)
+	}
+	hexes := []jamHex{{H3: "in", Lat: 56.5, Lon: 24}, {H3: "corner", Lat: 57.9, Lon: 23.1}}
+	if got := jamClipPolygon(hexes, p); len(got) != 1 || got[0].H3 != "in" {
+		t.Fatalf("clip %v", got)
+	}
+	if got := jamClipPolygon(hexes, nil); len(got) != 2 {
+		t.Fatal("nil polygon keeps all")
+	}
+	// 1x1 degree square at the equator is about 12,364 km².
+	sq, _ := jamParsePolygon("0,0;0,1;1,1;1,0")
+	if a := jamPolygonAreaKm2(sq); math.Abs(a-12364) > 100 {
+		t.Fatalf("area %v", a)
+	}
+	for _, bad := range []string{"56,23;58,24", "x,y;1,2;3,4", "56,23;56,23;56,23", "95,0;1,1;2,2"} {
+		if _, err := jamParsePolygon(bad); err == nil {
+			t.Fatalf("%q should fail", bad)
+		}
+	}
+}

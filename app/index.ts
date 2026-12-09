@@ -220,6 +220,7 @@ const watch = z.object({
   id: z.string(),
   name: z.string(),
   bbox,
+  polygon: z.array(z.array(z.number())).optional().describe("Geofence ring [[lon,lat],...] when the area was drawn as a polygon"),
   threshold_pct: z.number(),
   min_aircraft: z.number(),
   min_hexes: z.number(),
@@ -241,6 +242,11 @@ const eventOut = z.object({
   timestamp: z.string(),
   data: z.record(z.string(), z.any()),
 });
+
+const polygonInput = z
+  .string()
+  .optional()
+  .describe("Drawn area (geofence) as 'lat,lon;lat,lon;...' with 3+ points; hexes whose centre is inside count. Use instead of region/bbox/watch.");
 
 const areaInput = {
   region: z.string().optional().describe("Region id, e.g. baltic, nordic, black-sea, east-med, middle-east, europe (see jam_status)"),
@@ -345,11 +351,11 @@ const liveMeta = (r: any) =>
 const hhmm = (iso?: string) => (iso ? `${iso.slice(11, 16)} UTC` : "");
 const whenText = (r: any) => (r.live ? `last ${r.window_min} min (to ${hhmm(r.window_to)}, ${r.sweeps} sweep(s))` : `UTC day ${r.date}`);
 
-interface CurrentArgs { region?: string; bbox?: string; watch?: string; min_level?: "low" | "medium" | "high"; date?: string; window_min?: number }
-async function buildCurrent({ region, bbox, watch, min_level = "medium", date, window_min }: CurrentArgs) {
+interface CurrentArgs { region?: string; bbox?: string; watch?: string; polygon?: string; min_level?: "low" | "medium" | "high"; date?: string; window_min?: number }
+async function buildCurrent({ region, bbox, watch, polygon, min_level = "medium", date, window_min }: CurrentArgs) {
   const win = pickWindow(window_min, date);
   // Fetch low too so the map shows coverage; the agent text lists only >= min_level.
-  const { r, note } = await liveOrDaily(["jam-current"], { region, bbox, watch, date, min_level: "low", limit: 0 }, win);
+  const { r, note } = await liveOrDaily(["jam-current"], { region, bbox, watch, polygon, date, min_level: "low", limit: 0 }, win);
   const synthetic = await isSynthetic();
   const rank = { low: 0, medium: 1, high: 2 } as const;
   const hits = (r.hexes ?? []).filter((h: any) => rank[h.level as keyof typeof rank] >= rank[min_level]);
@@ -361,7 +367,7 @@ async function buildCurrent({ region, bbox, watch, min_level = "medium", date, w
     date: r.date,
     ...liveMeta(r),
     ...(note ? { note } : {}),
-    request: { region, bbox, watch, min_level, window_min: win ?? 0, date },
+    request: { region, bbox, watch, polygon, min_level, window_min: win ?? 0, date },
     bbox: r.bbox,
     counts: r.counts,
     hexes: r.hexes ?? [],
@@ -566,9 +572,10 @@ export const jamCurrent = server.tool(
     name: "jam_current",
     title: "Jamming map",
     description:
-      "Where GPS interference is now: hexes at or above a level in a region, bbox or watched area, shown on an interactive map. By default it covers the live window (the last few minutes of collector sweeps); window_min=0 gives the whole UTC day so far, and date gives a past day.",
+      "Where GPS interference is now: hexes at or above a level in a region, bbox, watched area or drawn polygon, shown on an interactive map. By default it covers the live window (the last few minutes of collector sweeps); window_min=0 gives the whole UTC day so far, and date gives a past day. The map has tools for the user to draw geofences (polygon, box, circle), measure point to point, drop pins, compare areas and save an area as a watch; what they draw is shared with you.",
     inputSchema: z.object({
       ...areaInput,
+      polygon: polygonInput,
       min_level: level.default("medium").describe("Lowest level to return"),
       window_min: windowInput,
       date: z.string().optional().describe("UTC day YYYY-MM-DD; default: live window (or latest day when live is off)"),
@@ -632,6 +639,7 @@ export const mapRefresh = server.tool(
       corridor_km: z.number().optional(),
       bbox: z.string().optional(),
       watch: z.string().optional(),
+      polygon: z.string().optional(),
       min_level: level.optional(),
       top: z.number().int().min(1).max(50).optional(),
       window_min: z.number().int().min(0).max(360).optional(),
@@ -659,9 +667,10 @@ export const jamTrend = server.tool(
   {
     name: "jam_trend",
     title: "Area trend",
-    description: "How interference in an area changed: daily series with the latest day compared to its 7 and 30 day baselines. Answers 'what changed this week over X'.",
+    description: "How interference in an area changed: daily series with the latest day compared to its 7 and 30 day baselines. Answers 'what changed this week over X'. The area can be a region, bbox, watch or drawn polygon.",
     inputSchema: z.object({
       ...areaInput,
+      polygon: polygonInput,
       days: z.number().int().min(7).max(120).default(30),
       date: z.string().optional().describe("End day YYYY-MM-DD; default latest"),
     }),
@@ -669,9 +678,9 @@ export const jamTrend = server.tool(
     view: { name: "area-trend", description: "Line chart of an area's interference against its baseline", prefersBorder: true },
     annotations: readOnly,
   },
-  async ({ region, bbox, watch, days, date }) => {
+  async ({ region, bbox, watch, polygon, days, date }) => {
     try {
-      const r = await cli(["trend", ...flags({ region, bbox, watch, days, date })]);
+      const r = await cli(["trend", ...flags({ region, bbox, watch, polygon, days, date })]);
       const synthetic = await isSynthetic();
       const data = { ...r, synthetic };
       delete (data as any).bbox;
@@ -865,11 +874,12 @@ export const watchAdd = server.tool(
   {
     name: "watch_add",
     title: "Add watched area",
-    description: "Add or replace a watched area (region, bbox, airport, or centre + radius) with an alert threshold. The area is checked on every refresh and fires jamming.threshold_crossed / jamming.cleared events, and forecast.risk_rising when its forecast for the next hours rises.",
+    description: "Add or replace a watched area (region, bbox, drawn polygon geofence, airport, or centre + radius) with an alert threshold. The area is checked on every refresh and fires jamming.threshold_crossed / jamming.cleared events, and forecast.risk_rising when its forecast for the next hours rises.",
     inputSchema: z.object({
       name: z.string().min(1).describe("Display name; its slug becomes the id"),
       region: z.string().optional(),
       bbox: z.string().optional().describe("'minLon,minLat,maxLon,maxLat'"),
+      polygon: polygonInput,
       center: z.string().optional().describe("'lat,lon' (with radius_km)"),
       airport: z.string().optional().describe("ICAO or IATA airport code as the centre (radius_km default 100)"),
       radius_km: z.number().positive().optional(),
@@ -883,7 +893,7 @@ export const watchAdd = server.tool(
     try {
       const w = await cli(["watch", "add", ...flags(args)]);
       await scheduler.check().then((c) => scheduler.deliver(c.new_events)).catch(() => {});
-      return { content: [{ type: "text" as const, text: `Watching "${w.name}" (id ${w.id}), threshold ${w.threshold_pct}%, bbox ${JSON.stringify(w.bbox)}.` }] };
+      return { content: [{ type: "text" as const, text: `Watching "${w.name}" (id ${w.id}), threshold ${w.threshold_pct}%, ${w.polygon ? `geofence of ${w.polygon.length} points` : `bbox ${JSON.stringify(w.bbox)}`}.` }] };
     } catch (e) {
       return fail(e);
     }
@@ -948,6 +958,53 @@ export const jamSync = server.tool(
 );
 
 // App-only helpers used by the views (hidden from the model).
+
+// Map tools: daily trend for up to 6 drawn areas side by side.
+export const areaCompare = server.tool(
+  {
+    name: "area_compare",
+    description: "Daily interference series for several drawn areas or watches, for side-by-side comparison (map view helper)",
+    inputSchema: z.object({
+      areas: z
+        .array(z.object({ label: z.string(), polygon: z.string().optional(), bbox: z.string().optional(), watch: z.string().optional(), region: z.string().optional() }))
+        .min(1)
+        .max(6),
+      days: z.number().int().min(7).max(90).default(30),
+    }),
+    outputSchema: z.object({
+      areas: z.array(
+        z.object({
+          label: z.string(),
+          latest: trendDay.optional(),
+          baseline_7d: baseline.optional(),
+          direction_vs_7d: z.string().optional(),
+          series: z.array(trendDay),
+          note: z.string().optional(),
+        })
+      ),
+    }),
+    visibility: "app",
+    annotations: readOnly,
+  },
+  async ({ areas, days }) => {
+    try {
+      const rows = await Promise.all(
+        areas.map(async ({ label, polygon, bbox, watch, region }) => {
+          try {
+            const r = await cli(["trend", ...flags({ polygon, bbox, watch, region, days })]);
+            return { label, latest: r.latest, baseline_7d: r.baseline_7d, direction_vs_7d: r.direction_vs_7d, series: (r.series ?? []).slice(-days), note: r.note };
+          } catch (e) {
+            return { label, series: [], note: String((e as Error)?.message ?? e) };
+          }
+        })
+      );
+      const text = rows.map((r) => (r.latest ? `${r.label}: ${r.latest.affected_hex_pct}% affected on ${r.latest.date}, ${r.direction_vs_7d ?? "n/a"} vs 7 days` : `${r.label}: ${r.note ?? "no data"}`)).join("\n");
+      return result({ areas: rows }, text);
+    } catch (e) {
+      return fail(e);
+    }
+  }
+);
 export const hexHistory = server.tool(
   {
     name: "hex_history",
