@@ -29,9 +29,9 @@ const server = new MCPServer<GpsjamUser>({
   instructions: [
     "GPS interference index on an H3 hex grid, live (the last few minutes of ADS-B sweeps, the default for jam_current and jam_hotspots) and per UTC day (history, trends, routes). A hex's level is the share of aircraft reporting low position integrity: low < 2%, medium 2-10%, high > 10%.",
     "Low integrity is an interference indicator, not proof of jamming (spoofing and avionics faults look the same); say so when reporting, and mention aircraft counts.",
-    "Start with jam_hotspots or jam_current for 'where is jamming now', jam_trend for 'what changed', route_exposure for flight routes, and watch_* for alerting.",
+    "Start with jam_hotspots or jam_current for 'where is jamming now', jam_trend for 'what changed', route_exposure for flight routes, airport_status for one airport (ICAO or IATA), flight_check for one flight by ADS-B callsign, and watch_* for alerting.",
     "For alerts, subscribe to the MCP Events jamming.threshold_crossed / jamming.new_hotspot, or poll jam_events_since.",
-    "Skills: jamming-daily-brief, jamming-incident-triage and route-risk-check describe the standard workflows.",
+    "Skills: jamming-daily-brief, jamming-incident-triage, route-risk-check and preflight-briefing (NOTAM-style brief for a route) describe the standard workflows.",
   ].join(" "),
   icons: [{ src: "icon.svg", mimeType: "image/svg+xml", sizes: ["512x512"] }],
   events: {
@@ -93,8 +93,17 @@ const routeSample = z.object({
   bad_pct: z.number(),
   h3: z.string().optional(),
 });
+const airportInfo = z.object({
+  icao: z.string().optional(),
+  iata: z.string().optional(),
+  name: z.string(),
+  city: z.string().optional(),
+  country: z.string().optional(),
+  lat: z.number(),
+  lon: z.number(),
+});
 const mapOutput = z.object({
-  mode: z.enum(["current", "hotspots", "route"]),
+  mode: z.enum(["current", "hotspots", "route", "airport", "flight"]),
   title: z.string(),
   area: z.string(),
   date: z.string(),
@@ -119,6 +128,37 @@ const mapOutput = z.object({
       samples: z.array(routeSample),
       segments: z.array(z.record(z.string(), z.any())),
       daily: z.array(z.object({ date: z.string(), affected_route_pct: z.number() })),
+    })
+    .optional(),
+  airport: z
+    .object({
+      info: airportInfo,
+      status: z.string().describe("affected (a high hex within the radius), watch (medium only), clear, no_data"),
+      basis: z.string().describe("live or day: which summary the status comes from"),
+      radius_km: z.number(),
+      approach_km: z.number(),
+      approach_level: z.string(),
+      live: z.record(z.string(), z.any()).optional(),
+      day: z.record(z.string(), z.any()),
+      daily: z.array(z.record(z.string(), z.any())),
+    })
+    .optional(),
+  flight: z
+    .object({
+      query: z.string(),
+      verdict: z.string().describe("in_interference, approaching, clear, not_found or unknown"),
+      reason: z.string(),
+      source: z.string().optional(),
+      basis: z.string().optional(),
+      ahead_min: z.number(),
+      aircraft: z.record(z.string(), z.any()).optional(),
+      position: z.object({ lat: z.number(), lon: z.number() }).optional(),
+      level_at_position: z.string().optional(),
+      around: z.record(z.string(), z.any()).optional(),
+      path_ahead: z.array(z.record(z.string(), z.any())),
+      first_interference_ahead: z.record(z.string(), z.any()).optional(),
+      recent_track: z.array(z.record(z.string(), z.any())),
+      others: z.number().describe("Other aircraft that matched the query"),
     })
     .optional(),
   synthetic: z.boolean().describe("True when the data comes from the synthetic development feed"),
@@ -339,6 +379,131 @@ async function buildHotspots({ region, bbox, top = 10, date, window_min }: Hotsp
   return { data, text };
 }
 
+// ------------------------------------------------------------------ airport + flight
+
+interface AirportArgs { airport: string; radius_km?: number; window_min?: number; date?: string; days?: number }
+async function buildAirport({ airport, radius_km = 100, window_min, date, days = 7 }: AirportArgs) {
+  const win = pickWindow(window_min, date);
+  const r = await cli(["airport-status", ...flags({ airport, radius_km, date, days, window_min: win })]);
+  const synthetic = await isSynthetic();
+  const ap = r.airport;
+  const label = [ap.icao, ap.iata].filter(Boolean).join("/") || ap.name;
+  const live = r.live;
+  const useLive = r.basis === "live";
+  const sum = useLive ? live.summary : r.day.summary;
+  // The map shows every hex in the box (low too) so coverage is visible.
+  const allHexes = (r.hexes ?? []).map(({ distance_km, bearing, ...h }: any) => h);
+  const note =
+    win && !live ? "This feed has no live window; showing the UTC day." :
+    win && live && !useLive ? `No aircraft near the airport in the last ${win} minutes; status is from the UTC day so far.` : undefined;
+  const data = {
+    mode: "airport" as const,
+    title: `${ap.name} (${label})`,
+    area: label,
+    date: useLive ? live.date : r.day.date,
+    ...(useLive ? { live: true, window_min: live.window_min, window_from: live.window_from, window_to: live.window_to, sweeps: live.sweeps, refresh_sec: LIVE_REFRESH_SEC } : { live: false }),
+    ...(note ? { note } : {}),
+    request: { airport, radius_km, window_min: win ?? 0, date, days },
+    bbox: r.bbox,
+    counts: sum.counts,
+    hexes: allHexes,
+    airport: { info: ap, status: r.status, basis: r.basis, radius_km: r.radius_km, approach_km: r.approach_km, approach_level: r.approach_level, ...(live ? { live } : {}), day: r.day, daily: r.daily ?? [] },
+    synthetic,
+    ...basemap(),
+  };
+  const fmtHex = (h: any) => (h ? `${h.bad_pct}% of ${h.aircraft} aircraft, ${h.distance_km} km ${h.bearing}` : "none");
+  const desc = (s: any) => `${s.status}: ${s.counts.high} high, ${s.counts.medium} medium, ${s.counts.low} low hexes; worst ${fmtHex(s.worst)}; nearest medium/high ${fmtHex(s.nearest_active)}; terminal area (${r.approach_km} km) ${s.approach_level}`;
+  const text =
+    `${ap.name} (${label}${ap.city ? `, ${ap.city}` : ""}), within ${r.radius_km} km. Status ${r.status.toUpperCase()} (from ${useLive ? `last ${live.window_min} min to ${hhmm(live.window_to)}` : `UTC day ${r.day.date}`}).` +
+    (live ? `\nLive, last ${live.window_min} min (${live.sweeps} sweep(s)): ${desc(live.summary)}.` : "") +
+    `\nUTC day ${r.day.date}${date ? "" : " so far"}: ${desc(r.day.summary)}.` +
+    `\nLast ${(r.daily ?? []).length} days: ${(r.daily ?? []).map((d: any) => `${d.date.slice(5)} ${d.status}${d.worst_bad_pct ? ` (max ${d.worst_bad_pct}%)` : ""}`).join(", ")}. Affected on ${r.affected_days} day(s).` +
+    (note ? `\n${note}` : "") +
+    (useLive ? `\nLive counts are small (hexes need ${live.min_aircraft}+ aircraft); one bad aircraft can make a hex high.` : "") +
+    "\nLow integrity is an interference indicator, not proof of jamming." +
+    (synthetic ? "\nNOTE: synthetic development data, not real-world." : "");
+  return { data, text };
+}
+
+interface FlightArgs { callsign?: string; hex?: string; ahead_min?: number; corridor_km?: number; window_min?: number }
+async function buildFlight({ callsign, hex, ahead_min = 30, corridor_km = 30, window_min }: FlightArgs) {
+  const win = window_min && window_min > 0 ? window_min : LIVE_WINDOW_MIN || 15;
+  const r = await cli(["flight-check", ...flags({ callsign, hex, ahead_min, corridor_km, window_min: win, min_aircraft: LIVE_MIN_AIRCRAFT })]);
+  const synthetic = await isSynthetic();
+  const f = (r.flights ?? [])[0];
+  const ac = f?.aircraft;
+  const pos = f?.position;
+  const pad = 2.5;
+  const pts = [pos, ...(f?.path_ahead ?? [])].filter(Boolean) as { lat: number; lon: number }[];
+  const bb = pts.length
+    ? [Math.min(...pts.map((p) => p.lon)) - pad * 1.6, Math.min(...pts.map((p) => p.lat)) - pad, Math.max(...pts.map((p) => p.lon)) + pad * 1.6, Math.max(...pts.map((p) => p.lat)) + pad]
+    : undefined;
+  // Every hex around the aircraft for the map (low included), from the same window.
+  let hexes: any[] = [];
+  let counts: any;
+  if (bb) {
+    try {
+      const cur = f.basis === "live"
+        ? await cli(["jam-current", ...flags({ bbox: bb.map((v) => v.toFixed(3)).join(","), min_level: "low", limit: 0, window_min: win, min_aircraft: LIVE_MIN_AIRCRAFT })])
+        : await cli(["jam-current", ...flags({ bbox: bb.map((v) => v.toFixed(3)).join(","), min_level: "low", limit: 0 })]);
+      hexes = cur.hexes ?? [];
+      counts = cur.counts;
+    } catch { /* the verdict does not depend on the map */ }
+  }
+  const w = f?.window;
+  const name = ac?.callsign || r.query;
+  const data = {
+    mode: "flight" as const,
+    title: `Flight ${name}${ac?.type ? ` (${ac.type}${ac.registration ? `, ${ac.registration}` : ""})` : ""}`,
+    area: name,
+    date: (w?.window_to ?? r.fetched_at ?? new Date().toISOString()).slice(0, 10),
+    ...(w ? { live: true, window_min: w.window_min, window_from: w.window_from, window_to: w.window_to, sweeps: w.sweeps, refresh_sec: LIVE_REFRESH_SEC } : { live: false }),
+    ...(r.note ? { note: r.note } : {}),
+    request: { callsign, hex, ahead_min, corridor_km, window_min: win },
+    ...(bb ? { bbox: bb } : {}),
+    ...(counts ? { counts } : {}),
+    hexes,
+    flight: {
+      query: r.query,
+      verdict: f?.verdict ?? r.verdict,
+      reason: f?.reason ?? r.reason,
+      source: r.source,
+      basis: f?.basis,
+      ahead_min,
+      ...(ac ? { aircraft: ac } : {}),
+      ...(pos ? { position: pos } : {}),
+      ...(f?.level_at_position ? { level_at_position: f.level_at_position } : {}),
+      ...(f?.around ? { around: f.around } : {}),
+      path_ahead: f?.path_ahead ?? [],
+      ...(f?.first_interference_ahead ? { first_interference_ahead: f.first_interference_ahead } : {}),
+      recent_track: ac?.recent_track ?? [],
+      others: Math.max(0, (r.flights ?? []).length - 1),
+    },
+    synthetic,
+    ...basemap(),
+  };
+  const verdictText: Record<string, string> = { in_interference: "IN INTERFERENCE", approaching: "APPROACHING INTERFERENCE", clear: "CLEAR", not_found: "NOT FOUND", unknown: "UNKNOWN" };
+  const lines: string[] = [`${name}: ${verdictText[data.flight.verdict] ?? data.flight.verdict}. ${data.flight.reason}.`];
+  if (ac) {
+    const alt = ac.on_ground ? "on the ground" : ac.alt_baro !== undefined ? `FL${Math.round(Number(ac.alt_baro) / 100)}` : "altitude n/a";
+    lines.push(
+      `Aircraft ${ac.hex}${ac.registration ? ` ${ac.registration}` : ""}${ac.type ? ` ${ac.type}` : ""} at ${pos ? `${pos.lat.toFixed(2)},${pos.lon.toFixed(2)}` : "unknown position"}, ${alt}, ${ac.gs ?? "?"} kt, track ${ac.track ?? "?"}. ` +
+        `Own integrity: NACp ${ac.nac_p ?? "n/a"}${ac.nic !== undefined ? `, NIC ${ac.nic}` : ""}${ac.position_lost ? " (position lost)" : ""}${ac.degraded ? " (degraded)" : " (normal)"}.`
+    );
+    if (f?.around) lines.push(`Within 100 km (${f.basis === "live" ? `last ${win} min` : "UTC day"}): ${f.around.counts.high} high, ${f.around.counts.medium} medium, ${f.around.counts.low} low hexes.`);
+    if (data.flight.first_interference_ahead) {
+      const h = data.flight.first_interference_ahead;
+      lines.push(`Ahead (${ahead_min} min, straight line on current track): first ${h.level} hex ${h.km_from_start} km / about ${h.minutes_ahead} min ahead near ${h.lat},${h.lon} (${h.bad_pct}% bad).`);
+    } else if ((f?.path_ahead ?? []).length) lines.push(`Ahead (${ahead_min} min, straight line on current track): no medium or high hexes.`);
+    if (f?.recent_sweeps) lines.push(`Recent track: degraded in ${f.recent_bad_sweeps} of ${f.recent_sweeps} hex/sweep reports in the last ${win} min.`);
+    if (data.flight.others) lines.push(`${data.flight.others} other aircraft also matched; showing the first.`);
+  }
+  if (r.note) lines.push(r.note);
+  lines.push("The path ahead assumes the current track; ADS-B does not carry the flight plan. Low integrity is an interference indicator, not proof of jamming.");
+  if (synthetic) lines.push("NOTE: synthetic development data, not real-world.");
+  return { data, text: lines.join("\n") };
+}
+
 // ------------------------------------------------------------------ tools
 
 export const jamStatus = server.tool(
@@ -426,10 +591,17 @@ export const jamHotspots = server.tool(
 export const mapRefresh = server.tool(
   {
     name: "map_refresh",
-    description: "Reload a jam_current or jam_hotspots map (map view helper)",
+    description: "Reload a jam_current, jam_hotspots, airport_status or flight_check map (map view helper)",
     inputSchema: z.object({
-      mode: z.enum(["current", "hotspots"]),
+      mode: z.enum(["current", "hotspots", "airport", "flight"]),
       region: z.string().optional(),
+      airport: z.string().optional(),
+      radius_km: z.number().optional(),
+      days: z.number().int().optional(),
+      callsign: z.string().optional(),
+      hex: z.string().optional(),
+      ahead_min: z.number().optional(),
+      corridor_km: z.number().optional(),
       bbox: z.string().optional(),
       watch: z.string().optional(),
       min_level: level.optional(),
@@ -443,7 +615,11 @@ export const mapRefresh = server.tool(
   },
   async ({ mode, ...args }) => {
     try {
-      const { data, text } = mode === "hotspots" ? await buildHotspots(args) : await buildCurrent(args);
+      const { data, text } =
+        mode === "hotspots" ? await buildHotspots(args)
+        : mode === "airport" ? await buildAirport({ ...args, airport: args.airport ?? "" })
+        : mode === "flight" ? await buildFlight(args)
+        : await buildCurrent(args);
       return result(data, text);
     } catch (e) {
       return fail(e);
@@ -525,9 +701,9 @@ export const routeExposure = server.tool(
   {
     name: "route_exposure",
     title: "Route check",
-    description: "Interference along a flight route: jammed segments, share of route affected, risk, and the last 7 days. Give ICAO airports (EFHK,EVRA) or points 'lat,lon;lat,lon'.",
+    description: "Interference along a flight route: jammed segments, share of route affected, risk, and the last 7 days. Give airports by ICAO or IATA code (EFHK,EVRA or HEL,RIX) or points 'lat,lon;lat,lon'.",
     inputSchema: z.object({
-      airports: z.string().optional().describe("ICAO codes in order, e.g. 'EFHK,EVRA,EPWA'"),
+      airports: z.string().optional().describe("ICAO or IATA codes in order, e.g. 'EFHK,EVRA,EPWA' or 'HEL,RIX,WAW'"),
       points: z.string().optional().describe("Waypoints 'lat,lon;lat,lon;...'"),
       corridor_km: z.number().min(5).max(200).default(30).describe("Half-width of the corridor"),
       date: z.string().optional(),
@@ -571,6 +747,60 @@ export const routeExposure = server.tool(
         (segs.length ? `\nAffected segments: ${segs.join("; ")}` : "") +
         `\nLast days: ${(r.daily ?? []).map((d: any) => `${d.date} ${d.affected_route_pct}%`).join(", ")}` +
         (synthetic ? "\nNOTE: synthetic development data." : "");
+      return result(data, text);
+    } catch (e) {
+      return fail(e);
+    }
+  }
+);
+
+export const airportStatus = server.tool(
+  {
+    name: "airport_status",
+    title: "Airport interference",
+    description:
+      "GPS interference around an airport, e.g. 'Is DXB affected now?'. Give an ICAO (OMDB) or IATA (DXB) code. Reports a status (affected = a high hex within the radius, watch = medium only, clear, no_data), the worst and nearest medium/high hexes with distance and bearing, the terminal area (50 km) level, the live window (last few minutes), the UTC day so far, and the last days, on a map.",
+    inputSchema: z.object({
+      airport: z.string().min(3).max(4).describe("ICAO (OMDB, EFHK) or IATA (DXB, HEL) code"),
+      radius_km: z.number().min(10).max(500).default(100).describe("Radius around the airport"),
+      window_min: windowInput,
+      date: z.string().optional().describe("UTC day YYYY-MM-DD instead of now"),
+      days: z.number().int().min(1).max(60).default(7).describe("Days of history"),
+    }),
+    outputSchema: mapOutput,
+    view: mapView("airport-map", "Interference hexes around an airport with its radius and terminal area"),
+    annotations: readOnly,
+  },
+  async (args) => {
+    try {
+      const { data, text } = await buildAirport(args);
+      return result(data, text);
+    } catch (e) {
+      return fail(e);
+    }
+  }
+);
+
+export const flightCheck = server.tool(
+  {
+    name: "flight_check",
+    title: "Flight check",
+    description:
+      "Is a specific flight crossing GPS interference right now? Give the callsign as broadcast in ADS-B (ICAO airline code + number, e.g. QTR1, UAE5, FIN1EA, not the IATA flight number QR1) or the ICAO 24-bit hex. Uses the live ADS-B feed: the aircraft's own position integrity (NACp), the live window around it, and the straight-ahead path on its current track and speed. Verdict: in_interference, approaching (with km and minutes), clear, or not_found. Shown on a map.",
+    inputSchema: z.object({
+      callsign: z.string().optional().describe("ADS-B callsign, e.g. QTR1, UAE5, FIN1EA"),
+      hex: z.string().optional().describe("ICAO 24-bit address, e.g. 06a0a5"),
+      ahead_min: z.number().min(5).max(120).default(30).describe("Minutes of path ahead to check"),
+      corridor_km: z.number().min(5).max(100).default(30).describe("Half-width of the path corridor"),
+    }),
+    outputSchema: mapOutput,
+    view: mapView("flight-map", "Aircraft position, recent track and path ahead on the live interference map"),
+    annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: true },
+  },
+  async (args) => {
+    try {
+      if (!args.callsign && !args.hex) return fail("Give callsign (e.g. QTR1) or hex.");
+      const { data, text } = await buildFlight(args);
       return result(data, text);
     } catch (e) {
       return fail(e);
@@ -823,6 +1053,36 @@ server.prompt(
         content: {
           type: "text",
           text: `Check route ${route} for GPS interference. Follow skill://route-risk-check/SKILL.md if available. Otherwise call route_exposure with airports=${route}, report risk, affected segments with km ranges, and the last 7 days, and suggest a watch_add for any segment that is high.`,
+        },
+      },
+    ],
+  })
+);
+
+server.prompt(
+  {
+    name: "preflight-briefing",
+    title: "Pre-flight GNSS briefing",
+    description: "NOTAM-style GNSS interference briefing for a route: departure, en-route, destination and alternates",
+    schema: z.object({
+      route: z.string().describe("Airports in order, ICAO or IATA, e.g. EFHK,EVRA or HEL-RIX"),
+      alternates: z.string().optional().describe("Alternate airports, e.g. EYVI,EETN"),
+      callsign: z.string().optional().describe("ADS-B callsign if the aircraft is already airborne"),
+    }),
+  },
+  async ({ route, alternates, callsign }) => ({
+    messages: [
+      {
+        role: "user",
+        content: {
+          type: "text",
+          text:
+            `Write a pre-flight GNSS interference briefing for route ${route}${alternates ? ` with alternates ${alternates}` : ""}${callsign ? ` (flight ${callsign})` : ""}. ` +
+            "Follow skill://preflight-briefing/SKILL.md if available. Otherwise: call jam_status; airport_status for the departure, destination and each alternate; " +
+            `route_exposure with airports=${route}; jam_hotspots (live) around the route to say whether affected segments are active now; jam_trend for any high segment` +
+            (callsign ? `; flight_check for ${callsign}` : "") +
+            ". Write it NOTAM-style in UTC: one item per location (A location, B/C validity, E text with level, km and bearing, aircraft counts, last 7 days), then a one-line summary and crew considerations. " +
+            "Mark it informational from ADS-B integrity data, not an official NOTAM, and write 'GNSS interference' rather than jamming or spoofing.",
         },
       },
     ],

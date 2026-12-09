@@ -13,11 +13,11 @@ There are two feeds. `feed/adsb.mjs` builds a live jamming index from public ADS
                          │  Streamable HTTP /mcp
 ┌────────────────────────▼─────────────────────────────────────────┐
 │ app/  mcp-use server (TypeScript)                                │
-│  • 13 tools (incl. 2 app-only helpers)   • MCP Apps views:       │
+│  • 16 tools (incl. 3 app-only helpers)   • MCP Apps views:       │
 │  • resources gpsjam://area/{id}/latest     jam-map, hotspot-map, │
 │    and gpsjam://events/recent              route-map, area-trend,│
 │  • 4 MCP Events (SEP-3415, webhook+poll)   watch-manager         │
-│  • 3 skills (SEP-2640) + prompt fallbacks  (deck.gl H3 on        │
+│  • 4 skills (SEP-2640) + prompt fallbacks  (deck.gl H3 on        │
 │  • scheduler → Slack / signed webhooks      MapLibre)            │
 └────────────────────────┬─────────────────────────────────────────┘
                          │ execFile  gpsjam-pp-cli <cmd>  (JSON)
@@ -27,7 +27,8 @@ There are two feeds. `feed/adsb.mjs` builds a live jamming index from public ADS
 │  generated: status, regions, dates, interference, sync, sql, ... │
 │  hand-written (internal/cli/jam_*.go, survives reprints):        │
 │   history-sync, jam-current, hotspots, trend, route-exposure,    │
-│   watch add|list|remove, check (event detection), events-since   │
+│   watch add|list|remove, check (event detection), events-since,  │
+│   airport-status, flight-check                                   │
 │  SQLite: jam_hex_day, jam_day, jam_watch, jam_watch_state,       │
 │          jam_event                                               │
 └────────────────────────┬─────────────────────────────────────────┘
@@ -90,13 +91,19 @@ To trigger a demo alert on the synthetic feed: `curl -X POST localhost:8787/v1/_
 
 `jam_current` and `jam_hotspots` show the live window (the last 15 minutes) by default, with a "Last 15 min / Today" switch in the map that reloads every minute while live. `window_min: 0` gives the whole UTC day so far, and `date` gives a past day. Trends, history and route checks stay daily.
 
-Tools: `jam_status`, `jam_current` (map), `jam_hotspots` (map), `jam_trend` (chart), `jam_history`, `route_exposure` (map), `watch_add`, `watch_list` (manager view), `watch_remove`, `jam_events_since`, `jam_sync`. App-only tools: `hex_history`, `watch_list_data`, `map_refresh`.
+Tools: `jam_status`, `jam_current` (map), `jam_hotspots` (map), `jam_trend` (chart), `jam_history`, `route_exposure` (map), `airport_status` (map), `flight_check` (map), `watch_add`, `watch_list` (manager view), `watch_remove`, `jam_events_since`, `jam_sync`. App-only tools: `hex_history`, `watch_list_data`, `map_refresh`.
 
 Events: `jamming.threshold_crossed`, `jamming.cleared` (filter `watch_id`), `jamming.new_hotspot` (filter `region`), `data.feed_stale`.
 
 Resources: `gpsjam://area/{id}/latest`, `gpsjam://events/recent`, `skill://<name>/SKILL.md`.
 
-Skills and prompts: `jamming-daily-brief`, `jamming-incident-triage`, `route-risk-check`.
+Skills and prompts: `jamming-daily-brief`, `jamming-incident-triage`, `route-risk-check`, `preflight-briefing`.
+
+### Airport status, flight check and pre-flight briefing
+
+- **`airport_status(airport)`** takes an ICAO (`OMDB`) or IATA (`DXB`) code. Airports come from an embedded [OurAirports](https://ourairports.com/data/) list (public domain) of about 3,300 large and scheduled airports; `route_exposure` now accepts the same codes. It reports hexes within `radius_km` (default 100): a status (`affected` = any high hex, `watch` = medium only, `clear`, `no_data` = no coverage), the worst and nearest medium/high hex with distance and bearing, the terminal-area level (50 km), the live window, the UTC day so far and the last 7 days. The map draws the airport with its radius and terminal-area rings, and has the same "Last 15 min / Today" switch. CLI: `gpsjam-pp-cli airport-status --airport DXB --window-min 15`.
+- **`flight_check(callsign)`** takes the ADS-B callsign (ICAO airline code + number: `QTR1`, `UAE5`, `FIN1EA`) or the 24-bit `hex`. The feed's new `/v1/flight` looks the aircraft up live (adsb.fi, adsb.lol or airplanes.live callsign/hex endpoints; `ADSB_CALLSIGN_URL_TEMPLATE` / `ADSB_HEX_URL_TEMPLATE` for other sources, otherwise the last sweep) and adds the hexes it reported from in the live window. The verdict is `in_interference` (its own NACp is degraded, its position is lost, or it is inside a medium/high hex), `approaching` (a medium/high hex on the straight path ahead for `ahead_min`, with km and minutes), `clear` or `not_found`. ADS-B carries no flight plan, so "ahead" means the current track. The map shows the aircraft, its recent positions and the path ahead, and refreshes every minute. CLI: `gpsjam-pp-cli flight-check --callsign QTR1`. The synthetic feed has `SYN101` (approaching), `SYN102` (in interference) and `SYN103` (clear).
+- **`preflight-briefing`** (skill and prompt) writes a NOTAM-style, UTC brief for a route: one item per departure, en-route and destination/alternate, with levels, km and bearings, aircraft counts and the last 7 days, then crew considerations. It is marked informational, not an official NOTAM.
 
 ## Detection rules (cli `check`)
 
@@ -115,8 +122,8 @@ Skills and prompts: `jamming-daily-brief`, `jamming-incident-triage`, `route-ris
 ## Tests that ran
 
 - `go test ./...` in `cli/` (generated tests plus `jam_commands_test.go`).
-- `tests/mcp_smoke.py`: every tool, both resources, `skills/list` and `resources/read` on `skill://`, prompts, `events/list` and `events/poll`.
-- `tests/adsb_feed_test.py`: the live-feed adapter against a mock readsb aggregator. It checks that the jamming zone shows high hexes and nothing else does, and that per-hex history works.
+- `tests/mcp_smoke.py`: every tool (including `airport_status` live and daily, unknown codes, and `flight_check` for each synthetic verdict), both resources, `skills/list` and `resources/read` on `skill://`, prompts, `events/list` and `events/poll`.
+- `tests/adsb_feed_test.py`: the live-feed adapter against a mock readsb aggregator. It checks that the jamming zone shows high hexes and nothing else does, that per-hex history works, and that `/v1/flight` finds a flight by callsign (lookup endpoint) and by hex (last sweep) with its integrity and recent track.
 - Reprint check: `cli-printing-press generate --force` keeps `jam_*.go` and `extras.go` unchanged, and the result builds and passes the tests.
 - `tests/events_e2e.py`: a new synthetic day produces `threshold_crossed` and `new_hotspot`. The test checks the MCP webhook challenge and the v1 HMAC signature, the poll cursor, and the generic webhook signature.
 - Views were rendered in headless Chrome with `tests/host/` (a minimal MCP Apps host built on `@modelcontextprotocol/ext-apps` AppBridge), in both light and dark themes.

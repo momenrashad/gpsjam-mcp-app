@@ -15,8 +15,35 @@ type Level = "low" | "medium" | "high";
 interface Hex { h3: string; lat: number; lon: number; aircraft: number; bad_aircraft: number; bad_pct: number; level: Level; date: string }
 interface Hotspot { id: string; status: "new" | "persistent"; lat: number; lon: number; hexes: number; high_hexes: number; max_bad_pct: number; first_seen: string; region?: string }
 interface Sample { lat: number; lon: number; km_from_start: number; level: string; bad_pct: number }
+interface NearHex extends Hex { distance_km: number; bearing: string }
+interface AreaSummary { status: string; counts: Record<Level, number>; aircraft: number; area_bad_pct: number; worst?: NearHex; nearest_active?: NearHex; approach_level: string }
+interface AirportData {
+  info: { icao?: string; iata?: string; name: string; city?: string; country?: string; lat: number; lon: number };
+  status: string;
+  basis: string;
+  radius_km: number;
+  approach_km: number;
+  approach_level: string;
+  live?: { summary: AreaSummary; window_min: number; min_aircraft: number };
+  day: { date: string; summary: AreaSummary };
+  daily: { date: string; status: string; worst_bad_pct: number; high_hexes: number; medium_hexes: number }[];
+}
+interface PathPoint { lat: number; lon: number; km_from_start: number; minutes_ahead: number; level: string; bad_pct: number }
+interface FlightData {
+  query: string;
+  verdict: string;
+  reason: string;
+  ahead_min: number;
+  aircraft?: { hex: string; callsign: string; registration?: string; type?: string; alt_baro?: number | string; gs?: number; track?: number; nac_p?: number; nic?: number; degraded: boolean; position_lost: boolean; on_ground: boolean };
+  position?: { lat: number; lon: number };
+  level_at_position?: string;
+  path_ahead: PathPoint[];
+  first_interference_ahead?: PathPoint;
+  recent_track: { ts: string; lat: number; lon: number; bad: boolean }[];
+  others: number;
+}
 interface MapData {
-  mode: "current" | "hotspots" | "route";
+  mode: "current" | "hotspots" | "route" | "airport" | "flight";
   title: string;
   area: string;
   date: string;
@@ -25,6 +52,8 @@ interface MapData {
   hexes: Hex[];
   hotspots?: Hotspot[];
   route?: { names: string[]; length_km: number; affected_route_pct: number; risk: string; samples: Sample[]; segments: any[]; daily: { date: string; affected_route_pct: number }[] };
+  airport?: AirportData;
+  flight?: FlightData;
   synthetic: boolean;
   basemap_style?: string;
   live?: boolean;
@@ -59,6 +88,16 @@ function localStyle(dark: boolean): maplibregl.StyleSpecification {
 }
 
 function fitView(d: MapData) {
+  if (d.airport) {
+    const { lat, lon } = d.airport.info;
+    const dLat = (d.airport.radius_km * 1.25) / 111, dLon = dLat / Math.max(0.2, Math.cos((lat * Math.PI) / 180));
+    return [lon - dLon, lat - dLat, lon + dLon, lat + dLat] as [number, number, number, number];
+  }
+  if (d.flight?.position) {
+    const pts = [d.flight.position, ...d.flight.path_ahead, ...d.flight.recent_track];
+    const lons = pts.map((p) => p.lon), lats = pts.map((p) => p.lat);
+    return [Math.min(...lons) - 1.5, Math.min(...lats) - 1, Math.max(...lons) + 1.5, Math.max(...lats) + 1] as [number, number, number, number];
+  }
   const pts = d.route?.samples.length ? d.route.samples : d.hexes.filter((h) => h.level !== "low");
   let b = d.bbox && d.bbox[0] > -180 ? d.bbox : undefined;
   if (pts.length) {
@@ -155,6 +194,105 @@ function useLayers(d: MapData | undefined, selected: string | undefined, onPick:
         })
       );
     }
+    if (d.airport) {
+      const a = d.airport;
+      const p: [number, number] = [a.info.lon, a.info.lat];
+      layers.push(
+        new ScatterplotLayer<{ r: number; w: number }>({
+          id: "airport-rings",
+          data: [{ r: a.radius_km * 1000, w: 2 }, { r: a.approach_km * 1000, w: 1 }],
+          getPosition: () => p,
+          getRadius: (x) => x.r,
+          filled: false,
+          stroked: true,
+          getLineColor: dark ? [230, 230, 230, 220] : [30, 30, 30, 200],
+          getLineWidth: (x) => x.w,
+          lineWidthUnits: "pixels",
+        }),
+        new ScatterplotLayer({
+          id: "airport",
+          data: [a.info],
+          getPosition: () => p,
+          getRadius: 5,
+          radiusUnits: "pixels",
+          getFillColor: [37, 125, 224, 255],
+          getLineColor: [255, 255, 255, 255],
+          stroked: true,
+          lineWidthMinPixels: 2,
+        }),
+        new TextLayer({
+          id: "airport-label",
+          data: [a.info],
+          getPosition: () => p,
+          getText: () => a.info.icao || a.info.iata || a.info.name,
+          getSize: 13,
+          getColor: [20, 20, 20, 255],
+          background: true,
+          getBackgroundColor: [255, 255, 255, 220],
+          backgroundPadding: [3, 1],
+          getPixelOffset: [0, -16],
+          fontWeight: 600,
+        })
+      );
+    }
+    if (d.flight?.position) {
+      const f = d.flight;
+      const pos = f.position!;
+      const path = [pos as { lat: number; lon: number; level?: string }, ...f.path_ahead.slice(1)];
+      const segs = path.slice(1).map((q, i) => ({ from: path[i], to: q }));
+      layers.push(
+        new LineLayer<{ from: any; to: any }>({
+          id: "path-casing",
+          data: segs,
+          getSourcePosition: (x) => [x.from.lon, x.from.lat],
+          getTargetPosition: (x) => [x.to.lon, x.to.lat],
+          getColor: [255, 255, 255, 255],
+          getWidth: 6,
+          widthUnits: "pixels",
+        }),
+        new LineLayer<{ from: any; to: any }>({
+          id: "path-ahead",
+          data: segs,
+          getSourcePosition: (x) => [x.from.lon, x.from.lat],
+          getTargetPosition: (x) => [x.to.lon, x.to.lat],
+          getColor: (x) => [...(LEVEL_RGB[x.to.level] ?? LEVEL_RGB.none), 255] as [number, number, number, number],
+          getWidth: 3,
+          widthUnits: "pixels",
+        }),
+        new ScatterplotLayer<{ lat: number; lon: number; bad: boolean }>({
+          id: "recent-track",
+          data: f.recent_track,
+          getPosition: (x) => [x.lon, x.lat],
+          getRadius: 4,
+          radiusUnits: "pixels",
+          getFillColor: (x) => (x.bad ? [220, 60, 61, 230] : [37, 125, 224, 200]),
+        }),
+        new ScatterplotLayer({
+          id: "aircraft",
+          data: [pos],
+          getPosition: () => [pos.lon, pos.lat],
+          getRadius: 7,
+          radiusUnits: "pixels",
+          getFillColor: f.aircraft?.degraded ? [220, 60, 61, 255] : [37, 125, 224, 255],
+          getLineColor: [255, 255, 255, 255],
+          stroked: true,
+          lineWidthMinPixels: 2,
+        }),
+        new TextLayer({
+          id: "aircraft-label",
+          data: [pos],
+          getPosition: () => [pos.lon, pos.lat],
+          getText: () => f.aircraft?.callsign || f.query,
+          getSize: 13,
+          getColor: [20, 20, 20, 255],
+          background: true,
+          getBackgroundColor: [255, 255, 255, 220],
+          backgroundPadding: [3, 1],
+          getPixelOffset: [0, -18],
+          fontWeight: 600,
+        })
+      );
+    }
     return layers;
   }, [d, selected, onPick, dark]);
 }
@@ -169,7 +307,7 @@ export default function JamMap() {
   const [refreshError, setRefreshError] = useState<string | undefined>();
   const refresh = useCallTool("map_refresh" as any) as any;
   const shown = fresh ?? data;
-  const canToggle = !!shown && shown.mode !== "route" && !!shown.request;
+  const canToggle = !!shown && shown.mode !== "route" && shown.mode !== "flight" && !!shown.request;
   const reload = useMemo(
     () => (over: Record<string, unknown> = {}) => {
       const d = fresh ?? data;
@@ -339,6 +477,8 @@ export default function JamMap() {
                 <p className="jm-sub">Last days: {d.route.daily.map((x) => `${x.date.slice(5)} ${x.affected_route_pct}%`).join(" · ")}</p>
               </section>
             )}
+            {d.airport && <AirportCard a={d.airport} />}
+            {d.flight && <FlightCard f={d.flight} />}
             {d.hotspots && (
               <section className="jm-card">
                 <h3>Hotspots</h3>
@@ -370,6 +510,56 @@ export default function JamMap() {
         </div>
       </div>
     </ThemeProvider>
+  );
+}
+
+const STATUS_LABEL: Record<string, string> = {
+  affected: "Affected", watch: "Watch", clear: "Clear", no_data: "No coverage",
+  in_interference: "In interference", approaching: "Approaching interference", not_found: "Not found", unknown: "Unknown",
+};
+const STATUS_CLASS: Record<string, string> = { affected: "high", in_interference: "high", watch: "medium", approaching: "medium", clear: "low" };
+const near = (h?: NearHex) => (h ? `${h.bad_pct}% of ${h.aircraft} aircraft, ${h.distance_km} km ${h.bearing}` : "none");
+
+function AirportCard({ a }: { a: AirportData }) {
+  const s = a.basis === "live" && a.live ? a.live.summary : a.day.summary;
+  return (
+    <section className="jm-card">
+      <h3>{a.info.name}</h3>
+      <p className="jm-sub">{[a.info.icao, a.info.iata, a.info.city, a.info.country].filter(Boolean).join(" · ")}</p>
+      <p><b className={`jm-risk ${STATUS_CLASS[a.status] ?? ""}`}>{STATUS_LABEL[a.status] ?? a.status}</b> within {a.radius_km} km ({a.basis === "live" ? "live" : `UTC day ${a.day.date}`})</p>
+      <ul className="jm-list">
+        <li>Terminal area ({a.approach_km} km): {a.approach_level === "none" ? "no data" : a.approach_level}</li>
+        <li>Worst: {near(s.worst)}</li>
+        <li>Nearest medium/high: {near(s.nearest_active)}</li>
+        {a.live && a.basis === "live" && <li>Today so far: {STATUS_LABEL[a.day.summary.status] ?? a.day.summary.status}</li>}
+      </ul>
+      {a.daily.length > 0 && (
+        <p className="jm-sub" title="● affected · ◐ watch · ○ clear">Last days (● affected, ◐ watch, ○ clear): {a.daily.map((x) => `${x.date.slice(5)} ${x.status === "affected" ? "●" : x.status === "watch" ? "◐" : "○"}`).join(" ")}</p>
+      )}
+      <p className="jm-sub">Outer ring: {a.radius_km} km. Inner ring: terminal area.</p>
+    </section>
+  );
+}
+
+function FlightCard({ f }: { f: FlightData }) {
+  const ac = f.aircraft;
+  const alt = ac ? (ac.on_ground ? "on ground" : ac.alt_baro !== undefined ? `FL${Math.round(Number(ac.alt_baro) / 100)}` : "") : "";
+  const hit = f.first_interference_ahead;
+  return (
+    <section className="jm-card">
+      <h3>Flight {ac?.callsign || f.query}</h3>
+      <p><b className={`jm-risk ${STATUS_CLASS[f.verdict] ?? ""}`}>{STATUS_LABEL[f.verdict] ?? f.verdict}</b></p>
+      <p className="jm-sub">{f.reason}</p>
+      {ac && (
+        <ul className="jm-list">
+          <li>{[ac.type, ac.registration, ac.hex].filter(Boolean).join(" · ")}</li>
+          <li>{[alt, ac.gs !== undefined ? `${ac.gs} kt` : "", ac.track !== undefined ? `track ${Math.round(ac.track)}°` : ""].filter(Boolean).join(", ")}</li>
+          <li>Own integrity: NACp {ac.nac_p ?? "n/a"}{ac.position_lost ? ", position lost" : ac.degraded ? ", degraded" : ", normal"}</li>
+          {hit && <li>Ahead: {hit.level} in {hit.km_from_start} km, about {hit.minutes_ahead} min</li>}
+        </ul>
+      )}
+      <p className="jm-sub">Line: next {f.ahead_min} min on current track. Dots: recent positions (red = degraded).{f.others ? ` ${f.others} more aircraft matched.` : ""}</p>
+    </section>
   );
 }
 

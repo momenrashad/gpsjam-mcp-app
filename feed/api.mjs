@@ -62,11 +62,12 @@ function filterRows(rows, q, regions) {
  *   status(): object                        extra status fields (source, resolution, refreshed_at, synthetic, ...)
  *   history?(h3, from, to): row[]           optional fast path
  *   live?(windowMin): { from, to, sweeps, rows }   optional rolling window (/v1/live)
+ *   flight?({ callsign, hex, windowMin }): Promise<{ source, aircraft: [...], note? }>   optional live flight lookup (/v1/flight)
  *   dev?: { [path]: () => object }          extra POST endpoints (dev only)
  * }
  */
 export function serve(backend, { port = 8787, apiKey = "", regions = REGIONS, label = "feed" } = {}) {
-  function route(req, url) {
+  async function route(req, url) {
     const q = url.searchParams;
     const p = url.pathname.replace(/\/+$/, "");
     if (req.method === "POST" && backend.dev?.[p]) return backend.dev[p]();
@@ -101,6 +102,17 @@ export function serve(backend, { port = 8787, apiKey = "", regions = REGIONS, la
         hexes: out.slice(offset, offset + limit),
       };
     }
+    if (p === "/v1/flight") {
+      if (!backend.flight) throw httpErr(404, "this feed has no flight lookup");
+      const callsign = (q.get("callsign") || "").trim().toUpperCase();
+      const hex = (q.get("hex") || "").trim().toLowerCase();
+      if (!callsign && !hex) throw httpErr(400, "give callsign or hex");
+      if (callsign && !/^[A-Z0-9]{2,8}$/.test(callsign)) throw httpErr(400, "callsign must be 2-8 letters or digits");
+      if (hex && !/^~?[0-9a-f]{6}$/.test(hex)) throw httpErr(400, "hex must be a 6-digit ICAO 24-bit address");
+      const windowMin = Math.min(Math.max(1, Number(q.get("window_min") || 15) || 15), 360);
+      const r = await backend.flight({ callsign, hex, windowMin });
+      return { query: callsign || hex, fetched_at: new Date().toISOString(), nacp_bad_below: backend.status().nacp_bad_below ?? 8, ...r };
+    }
     const m = p.match(/^\/v1\/interference\/([0-9a-f]{15})\/history$/);
     if (m) {
       const h3 = m[1];
@@ -113,12 +125,12 @@ export function serve(backend, { port = 8787, apiKey = "", regions = REGIONS, la
     throw httpErr(404, "not found");
   }
 
-  const server = http.createServer((req, res) => {
+  const server = http.createServer(async (req, res) => {
     const url = new URL(req.url, `http://${req.headers.host || "localhost"}`);
     let status = 200, body;
     try {
       if (apiKey && req.headers.authorization !== `Bearer ${apiKey}` && url.pathname !== "/healthz") throw httpErr(401, "missing or bad API key");
-      body = url.pathname === "/healthz" ? { ok: true } : route(req, url);
+      body = url.pathname === "/healthz" ? { ok: true } : await route(req, url);
     } catch (e) {
       status = e.status || 500;
       body = { error: e.message };

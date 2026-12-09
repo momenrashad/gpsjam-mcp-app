@@ -156,6 +156,21 @@ function syntheticLive(windowMin) {
   return { from: new Date(to - windowMin * 60_000).toISOString(), to: new Date(to).toISOString(), sweeps: Math.max(1, Math.round(windowMin / 5)), rows };
 }
 
+// Synthetic flights for /v1/flight (development only): one heading into the
+// Kaliningrad hotspot, one inside it with degraded integrity, one in clear air.
+const SYN_FLIGHTS = [
+  { hex: "5f0101", flight: "SYN101", r: "SY-NAA", t: "A320", lat: 58.6, lon: 23.4, alt_baro: 36000, gs: 450, track: 212, nac_p: 9, nic: 8, type: "adsb_icao", seen_pos: 1 },
+  { hex: "5f0102", flight: "SYN102", r: "SY-NAB", t: "B738", lat: 54.8, lon: 20.4, alt_baro: 34000, gs: 430, track: 30, nac_p: 3, nic: 0, type: "adsb_icao", seen_pos: 1 },
+  { hex: "5f0103", flight: "SYN103", r: "SY-NAC", t: "A321", lat: 47.0, lon: 0.5, alt_baro: 38000, gs: 460, track: 270, nac_p: 10, nic: 8, type: "adsb_icao", seen_pos: 1 },
+];
+async function syntheticFlight({ callsign, hex }) {
+  const aircraft = SYN_FLIGHTS.filter((a) => (callsign ? a.flight === callsign : a.hex === hex.replace("~", ""))).map((a) => ({
+    hex: a.hex, callsign: a.flight, registration: a.r, type: a.t, lat: a.lat, lon: a.lon, position_age_s: 1, position_lost: false,
+    alt_baro: a.alt_baro, gs: a.gs, track: a.track, nac_p: a.nac_p, nic: a.nic, source_type: a.type, degraded: a.nac_p < 8, on_ground: false, recent_track: [],
+  }));
+  return { source: "synthetic", aircraft, note: "synthetic development flights: SYN101, SYN102, SYN103" };
+}
+
 // ---- HTTP ----
 const dates = () => [...store.keys()].sort();
 serve(
@@ -163,6 +178,7 @@ serve(
     dates,
     day: (d) => store.get(d),
     live: CSV_DIR ? undefined : syntheticLive,
+    flight: CSV_DIR ? undefined : syntheticFlight,
     status: () => ({
       source, resolution: CSV_DIR ? csvRes : RES, refreshed_at: refreshedAt, synthetic: source === "synthetic",
       live: { available: !CSV_DIR, max_window_min: 1440 },

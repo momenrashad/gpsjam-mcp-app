@@ -21,6 +21,10 @@
 //   ADSB_DB=./data/adsb.sqlite   RETENTION_DAYS=60   INCLUDE_TODAY=1
 //   ADSB_SWEEPS=0        stop after N sweeps (tests); 0 = run forever
 //   LIVE_RETENTION_MIN=360  minutes of per-sweep observations kept for the live window (/v1/live)
+//   ADSB_CALLSIGN_URL_TEMPLATE=https://host/path/{callsign}   flight lookup by callsign (/v1/flight)
+//   ADSB_HEX_URL_TEMPLATE=https://host/path/{hex}             flight lookup by ICAO 24-bit address
+//     Both default to the ADSB_SOURCE's own endpoints. With a custom ADSB_URL_TEMPLATE and no
+//     lookup template, /v1/flight answers from the aircraft seen in the last sweep.
 //
 // Besides the per-day table, every sweep is also kept with its timestamp for
 // LIVE_RETENTION_MIN minutes. /v1/live aggregates the last N minutes the same
@@ -30,7 +34,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { latLngToCell } from "h3-js";
+import { cellToLatLng, latLngToCell } from "h3-js";
 import { REGIONS, makeRow, serve } from "./api.mjs";
 
 const env = process.env;
@@ -40,7 +44,15 @@ const SOURCES = {
   adsblol: "https://api.adsb.lol/v2/point/{lat}/{lon}/{dist}",
   airplaneslive: "https://api.airplanes.live/v2/point/{lat}/{lon}/{dist}",
 };
+const LOOKUPS = {
+  adsbfi: { callsign: "https://opendata.adsb.fi/api/v2/callsign/{callsign}", hex: "https://opendata.adsb.fi/api/v2/hex/{hex}" },
+  adsblol: { callsign: "https://api.adsb.lol/v2/callsign/{callsign}", hex: "https://api.adsb.lol/v2/hex/{hex}" },
+  airplaneslive: { callsign: "https://api.airplanes.live/v2/callsign/{callsign}", hex: "https://api.airplanes.live/v2/hex/{hex}" },
+};
 const TEMPLATE = env.ADSB_URL_TEMPLATE || SOURCES[env.ADSB_SOURCE || "adsbfi"];
+const builtinLookup = env.ADSB_URL_TEMPLATE ? {} : LOOKUPS[env.ADSB_SOURCE || "adsbfi"] ?? {};
+const CALLSIGN_TEMPLATE = env.ADSB_CALLSIGN_URL_TEMPLATE || builtinLookup.callsign || "";
+const HEX_TEMPLATE = env.ADSB_HEX_URL_TEMPLATE || builtinLookup.hex || "";
 if (!TEMPLATE) throw new Error(`unknown ADSB_SOURCE ${env.ADSB_SOURCE}; use adsbfi, adsblol, airplaneslive or set ADSB_URL_TEMPLATE`);
 const EXTRA_HEADERS = env.ADSB_HEADERS ? JSON.parse(env.ADSB_HEADERS) : {};
 const RADIUS_NM = Number(env.ADSB_RADIUS_NM || 250);
@@ -210,6 +222,7 @@ async function sweep() {
       const list = await fetchPoint(lat, lon);
       db.exec("BEGIN");
       for (const ac of list) {
+        remember(ac);
         const c = classify(ac);
         if (!c || !ac.hex) continue;
         const h3 = latLngToCell(c[0], c[1], RES);
@@ -232,12 +245,105 @@ async function sweep() {
   db.prepare(`DELETE FROM obs WHERE date < ?`).run(new Date(Date.now() - RETENTION_DAYS * 86_400_000).toISOString().slice(0, 10));
   db.prepare(`DELETE FROM live_obs WHERE ts < ?`).run(Date.now() - LIVE_RETENTION_MIN * 60_000);
   dayCache.delete(date);
+  forgetOld();
   stats.sweeps++;
   stats.last_sweep_finished = new Date().toISOString();
   stats.last_sweep_aircraft = aircraft;
   stats.last_sweep_errors = errors;
   setMeta.run("last_sweep_finished", stats.last_sweep_finished);
   console.log(`[adsb] sweep ${stats.sweeps}: ${POINTS.length} queries, ${aircraft} aircraft-cells, ${errors} errors`);
+}
+
+// ---------------------------------------------------------------- flight lookup (/v1/flight)
+
+// Aircraft seen in recent sweeps, by hex and by callsign. Fallback for /v1/flight
+// when the source has no lookup endpoint or the lookup fails.
+const recent = new Map(); // hex -> { ac, at }
+function remember(ac) {
+  if (ac?.hex) recent.set(String(ac.hex).toLowerCase(), { ac, at: Date.now() });
+}
+function forgetOld(maxAgeMs = 15 * 60_000) {
+  const cut = Date.now() - maxAgeMs;
+  for (const [k, v] of recent) if (v.at < cut) recent.delete(k);
+}
+
+/** Normalise a readsb-style aircraft record for /v1/flight. */
+export function flightState(ac, nacpBadBelow = NACP_BAD_BELOW, extraAgeS = 0) {
+  const hasPos = typeof ac.lat === "number" && typeof ac.lon === "number";
+  const lp = ac.lastPosition;
+  const lost = !hasPos && !!lp && typeof lp.lat === "number";
+  const nacp = typeof ac.nac_p === "number" ? ac.nac_p : null;
+  const num = (v) => (typeof v === "number" && Number.isFinite(v) ? v : undefined);
+  const isAdsb = String(ac.type ?? "adsb_icao").startsWith("adsb");
+  return {
+    hex: String(ac.hex ?? "").toLowerCase(),
+    callsign: String(ac.flight ?? "").trim().toUpperCase(),
+    registration: ac.r || undefined,
+    type: ac.t || undefined,
+    lat: hasPos ? ac.lat : lost ? lp.lat : null,
+    lon: hasPos ? ac.lon : lost ? lp.lon : null,
+    position_age_s: hasPos ? (num(ac.seen_pos) ?? 0) + extraAgeS : lost ? (num(lp.seen_pos) ?? 0) + extraAgeS : undefined,
+    position_lost: lost,
+    alt_baro: ac.alt_baro,
+    gs: num(ac.gs),
+    track: num(ac.track) ?? num(ac.true_heading) ?? num(ac.mag_heading),
+    nac_p: nacp ?? undefined,
+    nic: num(ac.nic),
+    source_type: ac.type,
+    degraded: lost || (isAdsb && nacp !== null && nacp < nacpBadBelow),
+    on_ground: ac.alt_baro === "ground",
+    squawk: ac.squawk || undefined,
+  };
+}
+
+async function lookupUpstream(template, key, value) {
+  const url = template.replace(`{${key}}`, encodeURIComponent(value));
+  const res = await fetch(url, {
+    headers: { "user-agent": "gpsjam-feed/0.1", accept: "application/json", ...EXTRA_HEADERS },
+    signal: AbortSignal.timeout(10_000),
+  });
+  if (!res.ok) throw new Error(`HTTP ${res.status} from ${new URL(url).host}`);
+  const body = await res.json();
+  return body.ac ?? body.aircraft ?? [];
+}
+
+const lookupCache = new Map(); // key -> { at, value }
+const recentTrack = db.prepare(`SELECT ts, h3, MAX(bad) AS bad FROM live_obs WHERE icao = ? AND ts >= ? GROUP BY ts, h3 ORDER BY ts`);
+
+async function flight({ callsign, hex, windowMin }) {
+  const key = callsign ? `c:${callsign}` : `h:${hex}`;
+  const hit = lookupCache.get(key);
+  let found, source, note;
+  if (hit && Date.now() - hit.at < 10_000) ({ found, source, note } = hit.value);
+  else {
+    const template = callsign ? CALLSIGN_TEMPLATE : HEX_TEMPLATE;
+    if (template) {
+      try {
+        found = (await lookupUpstream(template, callsign ? "callsign" : "hex", callsign || hex)).map((ac) => flightState(ac));
+        source = `adsb:${new URL(template).host}`;
+      } catch (e) {
+        note = `live lookup failed (${e.message}); answered from the last sweep`;
+      }
+    }
+    if (!found) {
+      found = [...recent.values()]
+        .filter(({ ac }) => (callsign ? String(ac.flight ?? "").trim().toUpperCase() === callsign : String(ac.hex).toLowerCase() === hex.replace("~", "")))
+        .map(({ ac, at }) => flightState(ac, NACP_BAD_BELOW, Math.round((Date.now() - at) / 1000)));
+      source = "last-sweep";
+      if (!template) note = "no lookup endpoint for this source; answered from aircraft seen in the last sweep (covered areas only)";
+    }
+    lookupCache.set(key, { at: Date.now(), value: { found, source, note } });
+    if (lookupCache.size > 500) lookupCache.delete(lookupCache.keys().next().value);
+  }
+  const from = Date.now() - windowMin * 60_000;
+  const aircraft = found.map((a) => ({
+    ...a,
+    recent_track: recentTrack.all(a.hex, from).map((r) => {
+      const [lat, lon] = cellToLatLng(r.h3);
+      return { ts: new Date(Number(r.ts)).toISOString(), h3: r.h3, lat: +lat.toFixed(4), lon: +lon.toFixed(4), bad: !!Number(r.bad) };
+    }),
+  }));
+  return { source, aircraft, ...(note ? { note } : {}) };
 }
 
 async function loop() {
@@ -259,6 +365,7 @@ if (import.meta.url === `file://${process.argv[1]}`) {
       day: dayRows,
       history: hexHistory,
       live: liveRows,
+      flight,
       status: () => ({
         source: `adsb:${new URL(TEMPLATE).host}`,
         resolution: RES,
@@ -269,6 +376,7 @@ if (import.meta.url === `file://${process.argv[1]}`) {
         query_points: POINTS.length,
         collector: stats,
         live: { available: true, max_window_min: LIVE_RETENTION_MIN, sweep_every_s: SWEEP_EVERY_S },
+        flight_lookup: { callsign: CALLSIGN_TEMPLATE ? new URL(CALLSIGN_TEMPLATE).host : "last-sweep", hex: HEX_TEMPLATE ? new URL(HEX_TEMPLATE).host : "last-sweep" },
       }),
     },
     { port: PORT, apiKey: env.FEED_API_KEY || "", label: "adsb" }
