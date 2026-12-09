@@ -52,6 +52,8 @@ export function describeEvent(e: JamEvent): string {
       return `:red_circle: GPS interference over threshold in *${d.watch_name}* ${when(d)}: ${d.hexes_over} hexes above ${d.threshold_pct}% bad aircraft (area ${d.area_bad_pct}%, worst ${d.worst_hex?.bad_pct}%).`;
     case "jamming.cleared":
       return `:large_green_circle: GPS interference cleared in *${d.watch_name}* ${when(d)} (area ${d.area_bad_pct}%).`;
+    case "forecast.risk_rising":
+      return `:crystal_ball: Rising GPS interference risk for *${d.watch_name}*: ${Math.round(d.max_probability * 100)}% chance of medium or high interference around ${String(d.peak_hour_utc).slice(11, 16)} UTC (in about ${d.hours_ahead} h). Forecast reliability ${d.reliability} (${d.hourly_history_days} day(s) of hourly history).`;
     case "jamming.new_hotspot":
       return `:warning: New GPS interference hotspot near ${d.lat}, ${d.lon}${d.region ? ` (${d.region})` : ""}: ${d.hexes} hexes, ${d.high_hexes} high, max ${d.max_bad_pct}% bad aircraft${d.live ? ` ${when(d)}` : ""}. First seen ${d.first_seen}.`;
     case "data.feed_stale":

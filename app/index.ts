@@ -30,8 +30,10 @@ const server = new MCPServer<GpsjamUser>({
     "GPS interference index on an H3 hex grid, live (the last few minutes of ADS-B sweeps, the default for jam_current and jam_hotspots) and per UTC day (history, trends, routes). A hex's level is the share of aircraft reporting low position integrity: low < 2%, medium 2-10%, high > 10%.",
     "Low integrity is an interference indicator, not proof of jamming (spoofing and avionics faults look the same); say so when reporting, and mention aircraft counts.",
     "Start with jam_hotspots or jam_current for 'where is jamming now', jam_trend for 'what changed', route_exposure for flight routes, airport_status for one airport (ICAO or IATA), flight_check for one flight by ADS-B callsign, and watch_* for alerting.",
-    "For alerts, subscribe to the MCP Events jamming.threshold_crossed / jamming.new_hotspot, or poll jam_events_since.",
-    "Skills: jamming-daily-brief, jamming-incident-triage, route-risk-check and preflight-briefing (NOTAM-style brief for a route) describe the standard workflows.",
+    "For alerts, subscribe to the MCP Events jamming.threshold_crossed / jamming.new_hotspot / forecast.risk_rising, or poll jam_events_since.",
+    "For causes use spoofing_vs_jamming (type), source_estimate (rough location with an error circle), jam_pattern (steady, intermittent, moving) and area_context (published advisories and GNSS NOTAMs). For the future use jam_forecast and route_forecast, and always quote their reliability.",
+    "Never say who is behind interference (a state, military or anyone else): the data shows the effect on aircraft, not the transmitter or its operator.",
+    "Skills: jamming-daily-brief, jamming-incident-triage, route-risk-check, preflight-briefing (NOTAM-style brief for a route), jamming-cause-analysis and jamming-forecast describe the standard workflows.",
   ].join(" "),
   icons: [{ src: "icon.svg", mimeType: "image/svg+xml", sizes: ["512x512"] }],
   events: {
@@ -103,7 +105,7 @@ const airportInfo = z.object({
   lon: z.number(),
 });
 const mapOutput = z.object({
-  mode: z.enum(["current", "hotspots", "route", "airport", "flight"]),
+  mode: z.enum(["current", "hotspots", "route", "airport", "flight", "forecast", "analysis"]),
   title: z.string(),
   area: z.string(),
   date: z.string(),
@@ -159,6 +161,32 @@ const mapOutput = z.object({
       first_interference_ahead: z.record(z.string(), z.any()).optional(),
       recent_track: z.array(z.record(z.string(), z.any())),
       others: z.number().describe("Other aircraft that matched the query"),
+    })
+    .optional(),
+  forecast: z
+    .object({
+      start: z.string(),
+      hours: z.number(),
+      reliability: z.string().describe("low, medium or high, from days of hourly history"),
+      reliability_note: z.string(),
+      hourly_history_days: z.number(),
+      peak: z.record(z.string(), z.any()).optional(),
+      series: z.array(z.record(z.string(), z.any())),
+      route: z.record(z.string(), z.any()).optional().describe("route_forecast: departure, arrival, segments, endpoints"),
+    })
+    .optional()
+    .describe("forecast mode: hex colours are probability bands (high = likely >= 60%, medium = possible 30-60%, low = below 30%)"),
+  analysis: z
+    .object({
+      kind: z.enum(["interference_type", "source_estimate", "pattern"]),
+      verdict: z.string().optional(),
+      confidence: z.string().optional(),
+      reason: z.string().optional(),
+      sources: z.array(z.record(z.string(), z.any())).optional(),
+      false_positions: z.array(z.record(z.string(), z.any())).optional(),
+      patterns: z.array(z.record(z.string(), z.any())).optional(),
+      indicators: z.record(z.string(), z.number()).optional(),
+      caveat: z.string(),
     })
     .optional(),
   synthetic: z.boolean().describe("True when the data comes from the synthetic development feed"),
@@ -837,12 +865,13 @@ export const watchAdd = server.tool(
   {
     name: "watch_add",
     title: "Add watched area",
-    description: "Add or replace a watched area (region, bbox, or centre + radius) with an alert threshold. The area is checked on every refresh and fires jamming.threshold_crossed / jamming.cleared events.",
+    description: "Add or replace a watched area (region, bbox, airport, or centre + radius) with an alert threshold. The area is checked on every refresh and fires jamming.threshold_crossed / jamming.cleared events, and forecast.risk_rising when its forecast for the next hours rises.",
     inputSchema: z.object({
       name: z.string().min(1).describe("Display name; its slug becomes the id"),
       region: z.string().optional(),
       bbox: z.string().optional().describe("'minLon,minLat,maxLon,maxLat'"),
       center: z.string().optional().describe("'lat,lon' (with radius_km)"),
+      airport: z.string().optional().describe("ICAO or IATA airport code as the centre (radius_km default 100)"),
       radius_km: z.number().positive().optional(),
       threshold: z.number().min(1).max(100).default(10).describe("% of bad aircraft in a hex that counts as over"),
       min_aircraft: z.number().int().min(1).default(10),
@@ -883,7 +912,7 @@ export const jamEventsSince = server.tool(
   {
     name: "jam_events_since",
     title: "Recent jamming events",
-    description: "Events recorded by the monitor (threshold crossed, cleared, new hotspot, feed stale) after a sequence number or time. Polling fallback for clients without MCP Events: pass next_after_seq from the previous call.",
+    description: "Events recorded by the monitor (threshold crossed, cleared, new hotspot, forecast risk rising, feed stale) after a sequence number or time. Polling fallback for clients without MCP Events: pass next_after_seq from the previous call.",
     inputSchema: z.object({
       after_seq: z.number().int().min(0).default(0),
       since: z.string().optional().describe("RFC 3339 time"),
@@ -952,6 +981,299 @@ export const watchListApp = server.tool(
   async () => {
     try {
       return result(await watchListData(), "ok");
+    } catch (e) {
+      return fail(e);
+    }
+  }
+);
+
+// ------------------------------------------------------------------ cause analysis
+
+const placeInput = {
+  ...areaInput,
+  airport: z.string().optional().describe("ICAO or IATA airport code, with radius_km"),
+  point: z.string().optional().describe("Centre 'lat,lon', with radius_km"),
+  radius_km: z.number().min(10).max(1000).optional().describe("Radius around airport or point"),
+};
+const NO_ATTRIBUTION = "This analysis shows the effect on aircraft, not the transmitter or its operator; it does not say who is behind it.";
+
+async function hexesForMap(bb: number[], win?: number) {
+  try {
+    const cur = await cli(["jam-current", ...flags({ bbox: bb.map((v) => v.toFixed(3)).join(","), min_level: "low", limit: 0, window_min: win, min_aircraft: win ? LIVE_MIN_AIRCRAFT : undefined })]);
+    return { hexes: cur.hexes ?? [], counts: cur.counts };
+  } catch {
+    return { hexes: [], counts: undefined };
+  }
+}
+
+export const spoofingVsJamming = server.tool(
+  {
+    name: "spoofing_vs_jamming",
+    title: "Jamming or spoofing?",
+    description:
+      "Is interference in an area jamming (signal blocked: aircraft lose position integrity) or spoofing (false signals: aircraft report wrong positions)? Reads per-aircraft ADS-B reports for the last window_min minutes and counts spoofing indicators: impossible position jumps, GNSS altitude far from barometric altitude, and several aircraft reported at the same spot (the false position is marked on the map). Verdict: jamming, spoofing, mixed, none or insufficient_data. Heuristic, and it never identifies who is responsible.",
+    inputSchema: z.object({ ...placeInput, window_min: z.number().int().min(5).max(360).default(60).describe("Minutes of aircraft reports") }),
+    outputSchema: mapOutput,
+    view: mapView("spoofing-map", "Interference hexes coloured by level, with false-position clusters"),
+    annotations: readOnly,
+  },
+  async ({ region, bbox, watch, airport, point, radius_km, window_min }) => {
+    try {
+      const r = await cli(["interference-type", ...flags({ region, bbox, watch, airport, point, radius_km, window_min })]);
+      const res = r.result;
+      const synthetic = await isSynthetic();
+      const fp = res.false_position_clusters ?? [];
+      const data = {
+        mode: "analysis" as const,
+        title: `Jamming or spoofing, ${r.area}`,
+        area: r.area,
+        date: String(r.window_to ?? "").slice(0, 10),
+        live: true, window_min: r.window_min, window_from: r.window_from, window_to: r.window_to, sweeps: r.sweeps,
+        ...(r.note ? { note: r.note } : {}),
+        bbox: r.bbox,
+        hexes: (res.hexes ?? []).map((h: any) => ({ ...h, date: String(r.window_to ?? "").slice(0, 10) })),
+        analysis: { kind: "interference_type" as const, verdict: res.verdict, confidence: res.confidence, reason: res.reason, false_positions: fp, indicators: res.indicators, caveat: r.caveat },
+        synthetic,
+        ...basemap(),
+      };
+      const text =
+        `${r.area}, last ${r.window_min} min (${r.sweeps} sweeps, ${res.aircraft} aircraft): ${String(res.verdict).toUpperCase().replace("_", " ")} (confidence ${res.confidence}). ${res.reason}.` +
+        `\nIndicators: ${res.indicators.integrity_loss} integrity loss, ${res.indicators.position_jump} position jumps, ${res.indicators.altitude_split} GNSS/baro altitude splits, ${res.indicators.colocated} reported on top of others.` +
+        (fp.length ? `\nFalse-position clusters (where spoofed aircraft were reported, not where they were): ${fp.slice(0, 3).map((c: any) => `${c.lat},${c.lon} (${c.aircraft} aircraft)`).join("; ")}.` : "") +
+        `\n${r.caveat}` +
+        (synthetic ? "\nNOTE: synthetic development data, not real-world." : "");
+      return result(data, text);
+    } catch (e) {
+      return fail(e);
+    }
+  }
+);
+
+export const sourceEstimate = server.tool(
+  {
+    name: "source_estimate",
+    title: "Interference source estimate",
+    description:
+      "Rough location of each interference source in an area, with an error circle (expect tens of km), drawn on a map. Clusters the affected hexes (live window by default) and takes their weighted centre, refined with degraded reports from low-flying aircraft; the circle grows when traffic around the area is uneven. Gives the nearest airport for orientation and whether it looks like jamming or spoofing. A location estimate only: it does not identify who or what transmits.",
+    inputSchema: z.object({
+      ...placeInput,
+      window_min: z.number().int().min(0).max(360).default(60).describe("Live window in minutes; 0 = latest stored day"),
+      date: z.string().optional().describe("Stored UTC day instead of the live window"),
+      top: z.number().int().min(1).max(20).default(5),
+    }),
+    outputSchema: mapOutput,
+    view: mapView("source-map", "Interference hexes with estimated source locations and error circles"),
+    annotations: readOnly,
+  },
+  async ({ region, bbox, watch, airport, point, radius_km, window_min, date, top }) => {
+    try {
+      const r = await cli(["source-estimate", ...flags({ region, bbox, watch, airport, point, radius_km, window_min, date, top })]);
+      const synthetic = await isSynthetic();
+      const srcs = r.sources ?? [];
+      const data = {
+        mode: "analysis" as const,
+        title: `Source estimates, ${r.area}`,
+        area: r.area,
+        date: r.date ?? "",
+        ...(r.live ? { live: true, window_min: r.window_min, window_from: r.window_from, window_to: r.window_to, sweeps: r.sweeps } : { live: false }),
+        bbox: r.bbox,
+        hexes: r.hexes ?? [],
+        analysis: { kind: "source_estimate" as const, sources: srcs, caveat: r.caveat },
+        synthetic,
+        ...basemap(),
+      };
+      const lines = srcs.map(
+        (s: any) =>
+          `${s.rank}. ${s.lat}, ${s.lon} ±${s.error_radius_km} km (${s.confidence} confidence${s.coverage_limited ? ", traffic missing on some sides" : ""}), ${s.near}${s.region ? `, ${s.region}` : ""}: ${s.hexes} hexes (${s.high_hexes} high), affected radius about ${s.affected_radius_km} km${s.type ? `, looks like ${s.type}` : ""}.`
+      );
+      const text =
+        (srcs.length ? `${srcs.length} estimated source(s), ${r.live ? `last ${r.window_min} min` : `UTC day ${r.date}`}:\n${lines.join("\n")}` : `No interference cluster to locate in ${r.area}.`) +
+        `\n${r.caveat}` + (synthetic ? "\nNOTE: synthetic development data, not real-world." : "");
+      return result(data, text);
+    } catch (e) {
+      return fail(e);
+    }
+  }
+);
+
+export const jamPattern = server.tool(
+  {
+    name: "jam_pattern",
+    title: "Interference pattern",
+    description:
+      "Behaviour fingerprint of each hotspot in an area over the last hours: steady (on all the time), intermittent (switches on and off), moving (the affected area drifts, e.g. a source on a ship or vehicle, with km/h and heading) or sporadic; plus days active in recent history and the hours of day it is usually active.",
+    inputSchema: z.object({ ...placeInput, window_min: z.number().int().min(30).max(360).default(360).describe("Minutes of aircraft reports (up to the feed's 6 hours)"), days: z.number().int().min(3).max(60).default(14) }),
+    outputSchema: mapOutput,
+    view: mapView("pattern-map", "Hotspots labelled with their pattern"),
+    annotations: readOnly,
+  },
+  async ({ region, bbox, watch, airport, point, radius_km, window_min, days }) => {
+    try {
+      const r = await cli(["pattern", ...flags({ region, bbox, watch, airport, point, radius_km, window_min, days })]);
+      const synthetic = await isSynthetic();
+      const pats = (r.hotspots ?? []).map(({ series, ...p }: any) => ({ ...p, series: (series ?? []).map((x: any) => ({ ts: x.ts, active: x.active, degraded: x.degraded, aircraft: x.aircraft })) }));
+      const { hexes, counts } = await hexesForMap(r.bbox, LIVE_WINDOW_MIN || 15);
+      const data = {
+        mode: "analysis" as const,
+        title: `Interference patterns, ${r.area}`,
+        area: r.area,
+        date: String(r.window_to ?? "").slice(0, 10),
+        live: true, window_min: r.window_min, window_from: r.window_from, window_to: r.window_to, sweeps: r.sweeps,
+        bbox: r.bbox,
+        counts,
+        hexes,
+        analysis: { kind: "pattern" as const, patterns: pats, caveat: r.caveat },
+        synthetic,
+        ...basemap(),
+      };
+      const text =
+        (pats.length ? `Patterns over the last ${Math.round(r.window_min / 60)} h:\n${pats.map((p: any) => `${p.rank}. ${p.region || ""} near ${p.lat},${p.lon} (${p.near}): ${p.summary}.`).join("\n")}` : `No active hotspot in ${r.area} over the last ${r.window_min} min.`) +
+        (r.hourly_history_days !== undefined && r.hourly_history_days < 7 ? `\nHours of day come from only ${r.hourly_history_days} day(s) of hourly history.` : "") +
+        `\n${r.caveat}` + (synthetic ? "\nNOTE: synthetic development data, not real-world." : "");
+      return result(data, text);
+    } catch (e) {
+      return fail(e);
+    }
+  }
+);
+
+export const areaContext = server.tool(
+  {
+    name: "area_context",
+    title: "Area context",
+    description:
+      "Public information near a hotspot, as context only: areas named in EASA's GNSS outage bulletin, FIRs on EASA's list of reported GNSS interference, any conflict-zone bulletins the operator has added, and current NOTAMs that mention GNSS for nearby airports (when a NOTAM API is configured). Every item has its source and date. It never says who causes the interference, and you must not either.",
+    inputSchema: z.object({
+      ...placeInput,
+      lat: z.number().optional(),
+      lon: z.number().optional(),
+    }),
+    annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: true },
+  },
+  async ({ region, bbox, watch, airport, point, radius_km, lat, lon }) => {
+    try {
+      const r = await cli(["area-context", ...flags({ region, bbox, watch, airport, point, radius_km, lat, lon })]);
+      const items = r.items ?? [];
+      const n = r.notams ?? {};
+      const text =
+        `Context for ${r.area} (within ${r.radius_km} km):` +
+        (items.length ? "\n" + items.map((i: any) => `- ${i.name} (${i.source}, ${i.as_of}${i.stale ? ", may be out of date" : ""}${i.expired ? ", EXPIRED" : ""}): ${i.within_approx_area ? "covers the area (approximate box)" : `${i.distance_km} km away`}`).join("\n") : "\n- No listed advisories nearby.") +
+        (n.gnss_notams ? `\nGNSS NOTAMs at ${(n.airports_checked ?? []).join(", ") || "no airport"}: ${n.gnss_notams.length ? n.gnss_notams.map((x: any) => `${x.location} ${x.id}: ${String(x.text).slice(0, 160)}`).join(" | ") : "none"}` : `\nNOTAMs: ${n.note ?? "not configured"}`) +
+        `\n${r.disclaimer}`;
+      return result(r, text);
+    } catch (e) {
+      return fail(e);
+    }
+  }
+);
+
+// ------------------------------------------------------------------ forecast
+
+const FORECAST_HOURS = envNum("GPSJAM_FORECAST_HOURS", 6);
+const FORECAST_THRESHOLD = envNum("GPSJAM_FORECAST_THRESHOLD", 0.5);
+
+const pctOf = (p: number) => `${Math.round(p * 100)}%`;
+
+export const jamForecast = server.tool(
+  {
+    name: "jam_forecast",
+    title: "Jamming forecast",
+    description:
+      "Chance of GPS interference in an area (region, bbox, watch, or airport/point + radius) for each coming UTC hour, on a map coloured by probability. Built from hour-of-day patterns in recent history and what is active now (which dominates the first few hours). Always report its reliability: it depends on how many days of hourly history exist. A probability, not a confirmation.",
+    inputSchema: z.object({
+      ...placeInput,
+      hours: z.number().int().min(1).max(72).default(12),
+      start: z.string().optional().describe("First UTC hour, e.g. 2026-12-10T06:00Z; default the next hour"),
+    }),
+    outputSchema: mapOutput,
+    view: mapView("forecast-map", "Hexes coloured by the chance of interference"),
+    annotations: readOnly,
+  },
+  async ({ region, bbox, watch, airport, point, radius_km, hours, start }) => {
+    try {
+      const r = await cli(["forecast", ...flags({ region, bbox, watch, airport, point, radius_km, hours, start })]);
+      const synthetic = await isSynthetic();
+      const date = String(r.start).slice(0, 10);
+      const hexes = (r.hexes ?? []).map((h: any) => ({ h3: h.h3, date, lat: h.lat, lon: h.lon, aircraft: 0, bad_aircraft: 0, bad_pct: Math.round(h.p_active * 100), level: h.level }));
+      const counts = { low: 0, medium: 0, high: 0 } as Record<string, number>;
+      for (const h of hexes) counts[h.level]++;
+      const data = {
+        mode: "forecast" as const,
+        title: `Interference forecast, ${r.area}`,
+        area: r.area,
+        date,
+        live: false,
+        ...(r.note ? { note: r.note } : {}),
+        bbox: r.bbox,
+        counts: counts as any,
+        hexes,
+        forecast: { start: r.start, hours: r.hours, reliability: r.reliability, reliability_note: r.reliability_note, hourly_history_days: r.hourly_history_days, peak: r.peak, series: (r.series ?? []).map(({ top, ...x }: any) => x) },
+        synthetic,
+        ...basemap(),
+      };
+      const p = r.peak ?? {};
+      const text =
+        `${r.area}, next ${r.hours} h from ${String(r.start).slice(11, 16)} UTC ${date}: highest chance ${pctOf(p.max_p_active ?? 0)} (${String(p.risk ?? "").replace("_", " ")}) at ${String(p.hour_utc ?? "").slice(11, 16)} UTC.` +
+        `\nBy hour: ${(r.series ?? []).map((h: any) => `${h.hour_utc.slice(11, 13)}h ${pctOf(h.max_p_active)}`).join(", ")}.` +
+        `\nReliability: ${String(r.reliability).toUpperCase()}, ${r.reliability_note}` +
+        (r.note ? `\n${r.note}` : "") +
+        `\n${r.caveat}` + (synthetic ? "\nNOTE: synthetic development data, not real-world." : "");
+      return result(data, text);
+    } catch (e) {
+      return fail(e);
+    }
+  }
+);
+
+export const routeForecast = server.tool(
+  {
+    name: "route_forecast",
+    title: "Future route check",
+    description:
+      "Chance of GPS interference on a future flight, e.g. 'DXB to BEY tomorrow at 06:00 UTC'. Give airports (ICAO or IATA) or points and the departure time in UTC; the route is flown as great-circle legs at speed_kt, and each point gets the forecast for the hour the flight passes it. Reports likely/possible segments with times, expected minutes in interference, and the departure and arrival airports. Always quote the reliability.",
+    inputSchema: z.object({
+      airports: z.string().optional().describe("Codes in order, e.g. 'DXB,BEY' or 'EFHK,EVRA'"),
+      points: z.string().optional().describe("Waypoints 'lat,lon;lat,lon'"),
+      depart: z.string().optional().describe("Departure time UTC, e.g. 2026-12-10T06:00Z; default the next hour"),
+      speed_kt: z.number().min(100).max(700).default(450),
+      corridor_km: z.number().min(5).max(200).default(30),
+    }),
+    outputSchema: mapOutput,
+    view: mapView("route-forecast-map", "Route coloured by the chance of interference at the time the flight passes"),
+    annotations: readOnly,
+  },
+  async ({ airports, points, depart, speed_kt, corridor_km }) => {
+    try {
+      const r = await cli(["route-forecast", ...flags({ airports, points, depart, speed_kt, corridor_km })]);
+      const synthetic = await isSynthetic();
+      const date = String(r.depart_utc).slice(0, 10);
+      const samples = (r.samples ?? []).map((s: any) => ({ lat: s.lat, lon: s.lon, km_from_start: s.km_from_start, level: s.level, bad_pct: Math.round(s.p_active * 100), h3: s.h3 }));
+      const segs = (r.segments ?? []).map((s: any) => ({ from_km: s.from_km, to_km: s.to_km, level: s.risk, max_bad_pct: Math.round(s.max_p_active * 100) }));
+      const data = {
+        mode: "route" as const,
+        title: `Route ${r.route.join(" > ")}, departing ${String(r.depart_utc).slice(11, 16)} UTC ${date}`,
+        area: r.route.join(" > "),
+        date,
+        live: false,
+        ...(r.note ? { note: r.note } : {}),
+        bbox: r.bbox,
+        hexes: [],
+        route: { names: r.route, length_km: r.length_km, affected_route_pct: 0, risk: r.risk, samples, segments: segs, daily: [] },
+        forecast: {
+          start: r.depart_utc, hours: 0, reliability: r.reliability, reliability_note: r.reliability_note, hourly_history_days: r.hourly_history_days, series: [],
+          route: { depart_utc: r.depart_utc, arrive_utc: r.arrive_utc, max_p_active: r.max_p_active, expected_minutes_in_interference: r.expected_minutes_in_interference, endpoints: r.endpoints, segments: r.segments },
+        },
+        synthetic,
+        ...basemap(),
+      };
+      const text =
+        `${r.route.join(" > ")} (${r.length_km} km), departing ${String(r.depart_utc).slice(11, 16)} UTC ${date}, arriving about ${String(r.arrive_utc).slice(11, 16)} UTC: highest chance of interference ${pctOf(r.max_p_active)} (${String(r.risk).replace("_", " ")}), about ${r.expected_minutes_in_interference} min expected in interference.` +
+        ((r.segments ?? []).length ? `\nSegments: ${r.segments.map((s: any) => `km ${s.from_km}-${s.to_km} (${s.from_eta.slice(11, 16)}-${s.to_eta.slice(11, 16)} UTC) ${s.risk} ${pctOf(s.max_p_active)}`).join("; ")}` : "\nNo segment at 30% or more.") +
+        `\n${(r.endpoints ?? []).map((e: any) => `${e.role} ${e.name} at ${e.time_utc.slice(11, 16)} UTC: ${pctOf(e.p_active)}`).join("; ")}` +
+        `\nReliability: ${String(r.reliability).toUpperCase()}, ${r.reliability_note}` +
+        (r.note ? `\n${r.note}` : "") +
+        `\n${r.caveat}` + (synthetic ? "\nNOTE: synthetic development data, not real-world." : "");
+      return result(data, text);
     } catch (e) {
       return fail(e);
     }
@@ -1089,6 +1411,63 @@ server.prompt(
   })
 );
 
+server.prompt(
+  {
+    name: "jamming-cause-analysis",
+    title: "Analyse what is behind a hotspot",
+    description: "Jamming or spoofing, rough source location, pattern and public context for a hotspot, without attribution",
+    schema: z.object({
+      region: z.string().optional().describe("Region id"),
+      bbox: z.string().optional().describe("'minLon,minLat,maxLon,maxLat'"),
+      airport: z.string().optional().describe("Airport code"),
+    }),
+  },
+  async ({ region, bbox, airport }) => {
+    const where = region ? `region=${region}` : bbox ? `bbox=${bbox}` : airport ? `airport=${airport}` : "the top hotspot from jam_hotspots";
+    return {
+      messages: [
+        {
+          role: "user",
+          content: {
+            type: "text",
+            text:
+              `Analyse the GPS interference at ${where}. Follow skill://jamming-cause-analysis/SKILL.md if available. Otherwise call spoofing_vs_jamming, source_estimate, jam_pattern and area_context for that area, ` +
+              "and report: jamming or spoofing (with indicators and confidence), estimated source location with its error circle and nearest airport, the pattern (steady, intermittent, moving, hours of day), and the public context with sources and dates. " +
+              "Do not say or imply who is behind it (no state, military or other actor), even if asked: say the data shows the effect on aircraft, not the transmitter or its operator.",
+          },
+        },
+      ],
+    };
+  }
+);
+
+server.prompt(
+  {
+    name: "jamming-forecast",
+    title: "Jamming forecast",
+    description: "Forecast GPS interference for an area, airport or a future flight",
+    schema: z.object({
+      area: z.string().optional().describe("Region id or airport code"),
+      route: z.string().optional().describe("Airports in order for a future flight, e.g. DXB,BEY"),
+      depart: z.string().optional().describe("Departure time UTC, e.g. 2026-12-10T06:00Z"),
+    }),
+  },
+  async ({ area, route, depart }) => ({
+    messages: [
+      {
+        role: "user",
+        content: {
+          type: "text",
+          text:
+            (route ? `Forecast GPS interference for a flight ${route}${depart ? ` departing ${depart}` : ""}. ` : `Forecast GPS interference for ${area ?? "the main hotspot regions"} over the next 12 hours. `) +
+            "Follow skill://jamming-forecast/SKILL.md if available. Otherwise use " + (route ? "route_forecast" : "jam_forecast") +
+            ", lead with the highest chance and when, list the hours or segments at 30% or more, and always state the reliability and how many days of history it rests on. Call it a probability from past patterns, not a confirmation.",
+        },
+      },
+    ],
+  })
+);
+
 // ------------------------------------------------------------------ events + scheduler
 
 const handles = registerEvents(server);
@@ -1098,6 +1477,8 @@ const scheduler = new Scheduler(server, handles, {
   liveWindowMin: ALERTS_FROM_LIVE ? LIVE_WINDOW_MIN : 0,
   liveCheckSec: LIVE_CHECK_SEC,
   liveMinAircraft: LIVE_MIN_AIRCRAFT,
+  forecastHours: FORECAST_HOURS,
+  forecastThreshold: FORECAST_THRESHOLD,
 });
 if (process.env.GPSJAM_SCHEDULER !== "off") scheduler.start();
 

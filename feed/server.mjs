@@ -15,11 +15,20 @@
 //      SAMPLE_END_DATE (default: yesterday UTC), GPSJAM_CSV_DIR,
 //      SAMPLE_API_KEY (optional; when set, requests need Authorization: Bearer <key>).
 // Dev-only: POST /v1/_dev/advance adds one more day (to exercise the event scheduler).
+//
+// Synthetic per-aircraft samples (/v1/samples) and hourly profile (/v1/hourly/profile)
+// give each hotspot a known behaviour, so the analyses can be tested:
+//   kaliningrad      steady jamming (NACp drops, some positions lost)
+//   east-med         spoofing: aircraft inside it report a fixed false position,
+//                    with a position jump and geometric altitude far from barometric
+//   crimea           a jamming source moving east at about 25 km/h
+//   iraq-iran        intermittent: on and off in 30-minute blocks (even UTC hours in the hourly profile)
+//   gulf-of-finland  night only: 18:00-05:59 UTC
 
 import fs from "node:fs";
 import path from "node:path";
 import { latLngToCell, cellToLatLng, gridDisk, polygonToCells, greatCircleDistance } from "h3-js";
-import { makeRow, serve } from "./api.mjs";
+import { makeRow, profileFrom, serve } from "./api.mjs";
 
 const PORT = Number(process.env.PORT || 8787);
 const DAYS = Number(process.env.SAMPLE_DAYS || 45);
@@ -32,13 +41,14 @@ const CSV_DIR = process.env.GPSJAM_CSV_DIR || "";
 // (0 = that day, negative = days added later with /v1/_dev/advance).
 // to: null means still active.
 const HOTSPOTS = [
-  { id: "kaliningrad", lat: 54.7, lon: 20.5, radiusKm: 380, peak: 0.42, from: 999, to: null, rampLastWeek: 0.25 },
-  { id: "east-med", lat: 33.9, lon: 35.2, radiusKm: 420, peak: 0.55, from: 999, to: null },
-  { id: "crimea", lat: 45.0, lon: 34.0, radiusKm: 350, peak: 0.38, from: 999, to: null },
-  { id: "iraq-iran", lat: 33.0, lon: 46.0, radiusKm: 300, peak: 0.18, from: 999, to: null },
-  { id: "gulf-of-finland", lat: 59.9, lon: 27.5, radiusKm: 220, peak: 0.3, from: 2, to: null },   // new hotspot in the last 3 days
-  { id: "finnmark", lat: 69.7, lon: 29.5, radiusKm: 260, peak: 0.22, from: 30, to: 6 },      // clears 5 days ago
-  { id: "crete", lat: 35.3, lon: 24.8, radiusKm: 200, peak: 0.35, from: -1, to: null }, // appears on the first /v1/_dev/advance
+  // kind/hours drive the synthetic samples and hourly profile (see the header).
+  { id: "kaliningrad", lat: 54.7, lon: 20.5, radiusKm: 380, peak: 0.42, from: 999, to: null, rampLastWeek: 0.25, kind: "jam" },
+  { id: "east-med", lat: 33.9, lon: 35.2, radiusKm: 420, peak: 0.55, from: 999, to: null, kind: "spoof", spoof: [33.82, 35.49] },
+  { id: "crimea", lat: 45.0, lon: 34.0, radiusKm: 350, peak: 0.38, from: 999, to: null, kind: "jam", moveKmh: 25 },
+  { id: "iraq-iran", lat: 33.0, lon: 46.0, radiusKm: 300, peak: 0.18, from: 999, to: null, kind: "jam", intermittent: true },
+  { id: "gulf-of-finland", lat: 59.9, lon: 27.5, radiusKm: 220, peak: 0.3, from: 2, to: null, kind: "jam", night: true },   // new hotspot in the last 3 days
+  { id: "finnmark", lat: 69.7, lon: 29.5, radiusKm: 260, peak: 0.22, from: 30, to: 6, kind: "jam" },      // clears 5 days ago
+  { id: "crete", lat: 35.3, lon: 24.8, radiusKm: 200, peak: 0.35, from: -1, to: null, kind: "jam" }, // appears on the first /v1/_dev/advance
 ];
 
 const BACKGROUND_BBOX = [-10, 24, 60, 72];
@@ -171,6 +181,115 @@ async function syntheticFlight({ callsign, hex }) {
   return { source: "synthetic", aircraft, note: "synthetic development flights: SYN101, SYN102, SYN103" };
 }
 
+// ---- synthetic per-aircraft samples and hourly profile ----
+
+const STARTED = Date.now();
+const SWEEP_MS = 5 * 60_000;
+const activeOn = (hs, date) => { const o = offsetOf(date); return !(o > hs.from || (hs.to !== null && o < hs.to)); };
+/** Is the hotspot's source on at time t (ms)? */
+function sourceOn(hs, t) {
+  const hour = new Date(t).getUTCHours();
+  if (hs.night && !(hour >= 18 || hour < 6)) return false;
+  if (hs.intermittent && Math.floor(t / (30 * 60_000)) % 2 === 1) return false;
+  return true;
+}
+/** Source centre at time t: fixed, or drifting east for a moving source. */
+function sourceAt(hs, t) {
+  if (!hs.moveKmh) return [hs.lat, hs.lon];
+  const km = (hs.moveKmh * (t - (STARTED - 3 * 3_600_000))) / 3_600_000;
+  return [hs.lat, hs.lon + km / (111 * Math.cos((hs.lat * Math.PI) / 180))];
+}
+const move = ([lat, lon], bearingDeg, km) => {
+  const b = (bearingDeg * Math.PI) / 180;
+  return [lat + (km * Math.cos(b)) / 111, lon + (km * Math.sin(b)) / (111 * Math.cos((lat * Math.PI) / 180))];
+};
+const hex6 = (n) => (n >>> 0).toString(16).padStart(6, "0").slice(-6);
+const AIRCRAFT_PER_HOTSPOT = 90;
+
+/** One synthetic report per aircraft per sweep around each active hotspot. */
+function syntheticSamples({ windowMin, bbox, limit }) {
+  const to = Date.now();
+  const from = to - windowMin * 60_000;
+  const [w, s, e, n] = bbox ?? [-180, -90, 180, 90];
+  const latest = dates().at(-1);
+  const out = [];
+  let total = 0, sweeps = 0;
+  for (let t = Math.ceil(from / SWEEP_MS) * SWEEP_MS; t <= to; t += SWEEP_MS) {
+    sweeps++;
+    for (const hs of HOTSPOTS) {
+      if (!activeOn(hs, latest)) continue;
+      const centre = sourceAt(hs, t);
+      const on = sourceOn(hs, t);
+      const R = hs.radiusKm * 0.9, box = hs.radiusKm * 1.3;
+      const passMs = (box / 833) * 3_600_000;
+      for (let k = 0; k < AIRCRAFT_PER_HOTSPOT; k++) {
+        const seed = hashStr(hs.id + ":" + k);
+        const phase = rand(seed) * passMs;
+        const pass = Math.floor((t + phase) / passMs);
+        const tau = ((t + phase) % passMs) / 3_600_000; // hours into this pass
+        const ps = hashStr(`${hs.id}:${k}:${pass}`);
+        // Each pass starts at a random point of the box on a random heading, so traffic is spread evenly.
+        const start = move(move([hs.lat, hs.lon], 0, (rand(ps) - 0.5) * 2 * box), 90, (rand(ps + 4) - 0.5) * 2 * box);
+        const heading = rand(ps + 1) * 360;
+        const truePos = move(start, heading, 833 * tau);
+        const altBaro = 22000 + Math.round(rand(ps + 2) * 17) * 1000;
+        const d = greatCircleDistance(truePos, centre, "km");
+        const hit = on && d < R;
+        const icao = hex6(hashStr(`${hs.id}:${k}:${pass}:icao`));
+        let lat = truePos[0], lon = truePos[1], nacp = 9 + (k % 2), bad = 0, lost = 0, altGeom = altBaro + 150 + Math.round(rand(ps + 3) * 200);
+        if (hit && hs.kind === "spoof") {
+          [lat, lon] = [hs.spoof[0] + (rand(ps + t) - 0.5) * 0.01, hs.spoof[1] + (rand(ps + t + 7) - 0.5) * 0.01];
+          altGeom = altBaro + 4500;
+          if (k % 2) { nacp = 0; bad = 1; }
+        } else if (hit) {
+          bad = 1;
+          nacp = Math.floor(rand(ps + t) * 4);
+          if (k % 10 === 0) lost = 1;
+        }
+        if (lon < w || lat < s || lon > e || lat > n) continue;
+        total++;
+        if (out.length >= limit) continue;
+        out.push({
+          ts: new Date(t).toISOString(), icao, h3: latLngToCell(lat, lon, RES), bad,
+          lat: +lat.toFixed(4), lon: +lon.toFixed(4), nacp: lost ? null : nacp, nic: lost ? null : bad ? 0 : 8,
+          alt_baro: altBaro, alt_geom: lost ? null : altGeom, gs: 450, track: +heading.toFixed(1), lost,
+        });
+      }
+    }
+  }
+  return { from: new Date(from).toISOString(), to: new Date(to).toISOString(), sweeps, total, samples: out };
+}
+
+/** Hourly profile from the synthetic days, with each hotspot's hours of activity. */
+function syntheticHourlyProfile({ bbox, days, minObs, halfLifeDays }) {
+  const ds = dates().slice(-days);
+  const rows = [], sweeps = [];
+  const owner = new Map();
+  const ownerOf = (r) => {
+    if (owner.has(r.h3)) return owner.get(r.h3);
+    const hs = HOTSPOTS.find((h) => greatCircleDistance([r.lat, r.lon], [h.lat, h.lon], "km") <= h.radiusKm) ?? null;
+    owner.set(r.h3, hs);
+    return hs;
+  };
+  for (const date of ds) {
+    for (let hour = 0; hour < 24; hour++) sweeps.push({ date, hour, sweeps: 12 });
+    for (const r of store.get(date) ?? []) {
+      const hs = ownerOf(r);
+      const obs = Math.max(minObs, Math.round(r.aircraft / 4));
+      for (let hour = 0; hour < 24; hour++) {
+        let pct = r.bad_pct;
+        if (hs && pct >= 2) {
+          const on = (!hs.night || hour >= 18 || hour < 6) && (!hs.intermittent || hour % 2 === 0);
+          if (!on) pct = 0.5;
+        }
+        rows.push({ date, hour, h3: r.h3, obs, bad: Math.round((obs * pct) / 100) });
+      }
+    }
+  }
+  const [w, s, e, n] = bbox ?? [-180, -90, 180, 90];
+  return profileFrom(rows, sweeps, { w, s, e, n, minObs, halfLifeDays, centre: (h3) => cellToLatLng(h3) });
+}
+
 // ---- HTTP ----
 const dates = () => [...store.keys()].sort();
 serve(
@@ -179,9 +298,13 @@ serve(
     day: (d) => store.get(d),
     live: CSV_DIR ? undefined : syntheticLive,
     flight: CSV_DIR ? undefined : syntheticFlight,
+    samples: CSV_DIR ? undefined : syntheticSamples,
+    hourlyProfile: CSV_DIR ? undefined : syntheticHourlyProfile,
     status: () => ({
       source, resolution: CSV_DIR ? csvRes : RES, refreshed_at: refreshedAt, synthetic: source === "synthetic",
       live: { available: !CSV_DIR, max_window_min: 1440 },
+      samples: { available: !CSV_DIR, max_window_min: 360 },
+      hourly: { available: !CSV_DIR, retention_days: DAYS },
     }),
     dev: CSV_DIR ? {} : { "/v1/_dev/advance": () => { advanceOneDay(); return { ok: true, latest_date: endDate }; } },
   },

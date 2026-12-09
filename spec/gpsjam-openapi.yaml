@@ -270,6 +270,101 @@ paths:
           content:
             application/json:
               schema: { $ref: "#/components/schemas/Error" }
+  /v1/samples:
+    get:
+      operationId: getSamples
+      summary: Per-aircraft reports in the live window
+      description: One row per aircraft per collector sweep in the last window_min minutes, with the reported position, NACp, NIC, barometric and geometric altitude, speed, track and whether the position was lost. Used for spoofing-vs-jamming, source estimates and patterns. Rows stored before these fields existed carry approx=true and the cell centre. Returns 404 when the feed has no per-aircraft samples.
+      tags: [interference]
+      parameters:
+        - { name: window_min, in: query, description: Minutes back from now, schema: { type: integer, default: 60 } }
+        - { name: bbox, in: query, description: "minLon,minLat,maxLon,maxLat", schema: { type: string } }
+        - { name: limit, in: query, schema: { type: integer, default: 50000, maximum: 200000 } }
+      responses:
+        "200":
+          description: Samples
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  window_min: { type: integer }
+                  from: { type: string, format: date-time }
+                  to: { type: string, format: date-time }
+                  sweeps: { type: integer }
+                  total: { type: integer }
+                  has_more: { type: boolean }
+                  nacp_bad_below: { type: number }
+                  samples:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        ts: { type: string, format: date-time }
+                        icao: { type: string }
+                        h3: { type: string }
+                        bad: { type: integer }
+                        lat: { type: number }
+                        lon: { type: number }
+                        approx: { type: boolean }
+                        nacp: { type: integer, nullable: true }
+                        nic: { type: integer, nullable: true }
+                        alt_baro: { type: integer, nullable: true }
+                        alt_geom: { type: integer, nullable: true }
+                        gs: { type: number, nullable: true }
+                        track: { type: number, nullable: true }
+                        lost: { type: integer, nullable: true }
+        "404":
+          description: The feed has no per-aircraft samples
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+  /v1/hourly/profile:
+    get:
+      operationId: getHourlyProfile
+      summary: Hour-of-day interference profile per hex
+      description: For each hex, how many past days it was observed, active (>= 2% bad) and high (> 10% bad) in each UTC hour of day, raw and weighted toward recent days (half_life_days). Used by the forecast. Returns 404 when the feed keeps no hourly history.
+      tags: [interference]
+      parameters:
+        - { name: bbox, in: query, description: "minLon,minLat,maxLon,maxLat", schema: { type: string } }
+        - { name: days, in: query, schema: { type: integer, default: 28, maximum: 120 } }
+        - { name: min_obs, in: query, description: Reports a hex-hour needs to count, schema: { type: integer, default: 3 } }
+        - { name: half_life_days, in: query, schema: { type: number, default: 7 } }
+      responses:
+        "200":
+          description: Profile
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  from: { type: string, format: date, nullable: true }
+                  to: { type: string, format: date, nullable: true }
+                  days: { type: integer, description: Days with any sweep }
+                  hours_with_sweeps: { type: integer }
+                  first_hour: { type: string, nullable: true }
+                  hexes:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        h3: { type: string }
+                        lat: { type: number }
+                        lon: { type: number }
+                        observed: { type: array, items: { type: integer }, description: Days observed per UTC hour (24 values) }
+                        active: { type: array, items: { type: integer } }
+                        high: { type: array, items: { type: integer } }
+                        observed_w: { type: array, items: { type: number } }
+                        active_w: { type: array, items: { type: number } }
+                        high_w: { type: array, items: { type: number } }
+                        days: { type: integer }
+                        active_days: { type: integer }
+                        last_active: { type: string, nullable: true }
+        "404":
+          description: The feed keeps no hourly history
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
   /v1/interference/{h3}/history:
     get:
       operationId: getHexHistory

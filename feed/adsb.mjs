@@ -30,12 +30,18 @@
 // LIVE_RETENTION_MIN minutes. /v1/live aggregates the last N minutes the same
 // way (an aircraft is "bad" in a cell if any of its reports there in the window
 // had low NACp), so clients can show what is happening now, not the whole day.
+//
+// Each live row also keeps the aircraft's reported position, NACp, NIC,
+// barometric and geometric altitude, speed and track (/v1/samples), which the
+// spoofing-vs-jamming, source-estimate and pattern analyses need. Every sweep
+// is also added to an hourly per-hex table kept for RETENTION_DAYS
+// (/v1/hourly/profile), which the forecast uses for hour-of-day patterns.
 
 import fs from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { cellToLatLng, latLngToCell } from "h3-js";
-import { REGIONS, makeRow, serve } from "./api.mjs";
+import { REGIONS, makeRow, profileFrom, serve } from "./api.mjs";
 
 const env = process.env;
 const PORT = Number(env.PORT || 8787);
@@ -121,10 +127,26 @@ CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT);
 CREATE TABLE IF NOT EXISTS live_obs (
   ts INTEGER NOT NULL, h3 TEXT NOT NULL, icao TEXT NOT NULL, bad INTEGER NOT NULL
 );
-CREATE INDEX IF NOT EXISTS live_obs_ts ON live_obs(ts);`);
+CREATE INDEX IF NOT EXISTS live_obs_ts ON live_obs(ts);
+CREATE TABLE IF NOT EXISTS hourly (
+  date TEXT NOT NULL, hour INTEGER NOT NULL, h3 TEXT NOT NULL,
+  obs INTEGER NOT NULL, bad INTEGER NOT NULL,
+  PRIMARY KEY (date, hour, h3)
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS hourly_sweeps (date TEXT NOT NULL, hour INTEGER NOT NULL, sweeps INTEGER NOT NULL, PRIMARY KEY (date, hour)) WITHOUT ROWID;`);
+// Per-aircraft detail columns for /v1/samples (added to databases created before them).
+const LIVE_DETAIL = { lat: "REAL", lon: "REAL", nacp: "INTEGER", nic: "INTEGER", alt_baro: "INTEGER", alt_geom: "INTEGER", gs: "REAL", track: "REAL", lost: "INTEGER" };
+{
+  const have = new Set(db.prepare(`PRAGMA table_info(live_obs)`).all().map((c) => c.name));
+  for (const [col, type] of Object.entries(LIVE_DETAIL)) if (!have.has(col)) db.exec(`ALTER TABLE live_obs ADD COLUMN ${col} ${type}`);
+}
 const upsert = db.prepare(`INSERT INTO obs (date, h3, icao, bad, n) VALUES (?, ?, ?, ?, 1)
   ON CONFLICT(date, h3, icao) DO UPDATE SET bad = MAX(bad, excluded.bad), n = n + 1`);
-const insertLive = db.prepare(`INSERT INTO live_obs (ts, h3, icao, bad) VALUES (?, ?, ?, ?)`);
+const insertLive = db.prepare(`INSERT INTO live_obs (ts, h3, icao, bad, lat, lon, nacp, nic, alt_baro, alt_geom, gs, track, lost) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`);
+const upsertHourly = db.prepare(`INSERT INTO hourly (date, hour, h3, obs, bad) VALUES (?, ?, ?, ?, ?)
+  ON CONFLICT(date, hour, h3) DO UPDATE SET obs = obs + excluded.obs, bad = bad + excluded.bad`);
+const bumpHourlySweeps = db.prepare(`INSERT INTO hourly_sweeps (date, hour, sweeps) VALUES (?, ?, 1)
+  ON CONFLICT(date, hour) DO UPDATE SET sweeps = sweeps + 1`);
 const setMeta = db.prepare(`INSERT OR REPLACE INTO meta (k, v) VALUES (?, ?)`);
 const getMeta = (k) => db.prepare(`SELECT v FROM meta WHERE k = ?`).get(k)?.v ?? null;
 
@@ -170,6 +192,66 @@ function liveRows(windowMin) {
   return { from: new Date(from).toISOString(), to: new Date(to).toISOString(), sweeps, rows };
 }
 
+/** Per-aircraft observations in the last windowMin minutes inside bbox (for spoofing/source/pattern analysis). */
+const cellCentre = new Map();
+function centreOf(h3) {
+  let c = cellCentre.get(h3);
+  if (!c) {
+    c = cellToLatLng(h3);
+    if (cellCentre.size > 200_000) cellCentre.clear();
+    cellCentre.set(h3, c);
+  }
+  return c;
+}
+function samples({ windowMin, bbox, limit }) {
+  const to = Date.now();
+  const from = to - windowMin * 60_000;
+  const [w, s, e, n] = bbox ?? [-180, -90, 180, 90];
+  // Rows from before the detail columns existed have no position: use the cell centre.
+  const rows = db
+    .prepare(`SELECT ts, icao, h3, bad, lat, lon, nacp, nic, alt_baro, alt_geom, gs, track, lost FROM live_obs WHERE ts >= ? ORDER BY ts`)
+    .all(from);
+  const out = [];
+  let total = 0;
+  for (const r of rows) {
+    let lat = r.lat, lon = r.lon, approx = false;
+    if (lat === null || lon === null) { [lat, lon] = centreOf(r.h3); approx = true; }
+    if (lon < w || lat < s || lon > e || lat > n) continue;
+    total++;
+    if (out.length >= limit) continue;
+    out.push({
+      ts: new Date(Number(r.ts)).toISOString(), icao: r.icao, h3: r.h3, bad: Number(r.bad),
+      lat: +Number(lat).toFixed(4), lon: +Number(lon).toFixed(4), ...(approx ? { approx: true } : {}),
+      nacp: r.nacp, nic: r.nic, alt_baro: r.alt_baro, alt_geom: r.alt_geom, gs: r.gs, track: r.track, lost: r.lost === null ? null : Number(r.lost),
+    });
+  }
+  const sweeps = Number(db.prepare(`SELECT COUNT(DISTINCT ts) AS s FROM live_obs WHERE ts >= ?`).get(from).s);
+  return { from: new Date(from).toISOString(), to: new Date(to).toISOString(), sweeps, total, samples: out };
+}
+
+/** Hour-of-day profile per hex over the last `days` days (for the forecast). */
+function hourlyProfile({ bbox, days, minObs, halfLifeDays }) {
+  const fromDate = new Date(Date.now() - (days - 1) * 86_400_000).toISOString().slice(0, 10);
+  const [w, s, e, n] = bbox ?? [-180, -90, 180, 90];
+  const sweeps = db.prepare(`SELECT date, hour, sweeps FROM hourly_sweeps WHERE date >= ? ORDER BY date, hour`).all(fromDate);
+  const rows = db.prepare(`SELECT date, hour, h3, obs, bad FROM hourly WHERE date >= ?`).all(fromDate);
+  return profileFrom(rows, sweeps, { w, s, e, n, minObs, centre: centreOf, halfLifeDays });
+}
+
+// The hourly table starts with this version: seed it once from the live rows still kept.
+if (getMeta("hourly_backfilled") === null) {
+  const rows = db.prepare(`SELECT ts, h3, COUNT(*) AS obs, SUM(bad) AS bad FROM live_obs GROUP BY ts, h3`).all();
+  const tsSeen = new Set();
+  db.exec("BEGIN");
+  for (const r of rows) {
+    const d = new Date(Number(r.ts));
+    upsertHourly.run(d.toISOString().slice(0, 10), d.getUTCHours(), r.h3, Number(r.obs), Number(r.bad));
+    if (!tsSeen.has(r.ts)) { tsSeen.add(r.ts); bumpHourlySweeps.run(d.toISOString().slice(0, 10), d.getUTCHours()); }
+  }
+  setMeta.run("hourly_backfilled", new Date().toISOString());
+  db.exec("COMMIT");
+}
+
 // ---------------------------------------------------------------- collector
 
 /** Classify one aircraft record from a readsb-style response. Returns [lat, lon, bad] or null. */
@@ -187,6 +269,23 @@ export function classify(ac, nacpBadBelow = NACP_BAD_BELOW, countLost = COUNT_LO
     return [lp.lat, lp.lon, 1];
   }
   return null;
+}
+
+/** Per-aircraft detail kept with each live row (for /v1/samples). */
+export function detailOf(ac) {
+  const num = (v) => (typeof v === "number" && Number.isFinite(v) ? v : null);
+  const hasPos = typeof ac.lat === "number" && typeof ac.lon === "number";
+  const lp = ac.lastPosition;
+  const lat = hasPos ? ac.lat : lp?.lat, lon = hasPos ? ac.lon : lp?.lon;
+  return {
+    lat: typeof lat === "number" ? +lat.toFixed(4) : null,
+    lon: typeof lon === "number" ? +lon.toFixed(4) : null,
+    nacp: num(ac.nac_p), nic: num(ac.nic),
+    alt_baro: num(ac.alt_baro) === null ? null : Math.round(ac.alt_baro),
+    alt_geom: num(ac.alt_geom) === null ? null : Math.round(ac.alt_geom),
+    gs: num(ac.gs), track: num(ac.track) ?? num(ac.true_heading),
+    lost: hasPos ? 0 : 1,
+  };
 }
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -215,6 +314,7 @@ async function sweep() {
   const date = today();
   const sweepTs = Date.now(); // live_obs rows carry their sweep's start time
   const seen = new Set(); // icao|h3 already counted in this sweep (overlapping circles)
+  const hourAgg = new Map(); // h3 -> [obs, bad] for the hourly table
   let aircraft = 0, errors = 0;
   for (const [lat, lon] of POINTS) {
     const t0 = Date.now();
@@ -230,7 +330,11 @@ async function sweep() {
         if (seen.has(key)) continue;
         seen.add(key);
         upsert.run(date, h3, String(ac.hex).toLowerCase(), c[2]);
-        insertLive.run(sweepTs, h3, String(ac.hex).toLowerCase(), c[2]);
+        const d = detailOf(ac);
+        insertLive.run(sweepTs, h3, String(ac.hex).toLowerCase(), c[2], d.lat, d.lon, d.nacp, d.nic, d.alt_baro, d.alt_geom, d.gs, d.track, d.lost);
+        const agg = hourAgg.get(h3) ?? [0, 0];
+        agg[0]++; agg[1] += c[2];
+        hourAgg.set(h3, agg);
         aircraft++;
       }
       db.exec("COMMIT");
@@ -242,7 +346,15 @@ async function sweep() {
     const wait = RATE_MS - (Date.now() - t0);
     if (wait > 0) await sleep(wait);
   }
-  db.prepare(`DELETE FROM obs WHERE date < ?`).run(new Date(Date.now() - RETENTION_DAYS * 86_400_000).toISOString().slice(0, 10));
+  const hour = new Date(sweepTs).getUTCHours();
+  db.exec("BEGIN");
+  for (const [h3, [obs, bad]] of hourAgg) upsertHourly.run(date, hour, h3, obs, bad);
+  bumpHourlySweeps.run(date, hour);
+  db.exec("COMMIT");
+  const cutDate = new Date(Date.now() - RETENTION_DAYS * 86_400_000).toISOString().slice(0, 10);
+  db.prepare(`DELETE FROM obs WHERE date < ?`).run(cutDate);
+  db.prepare(`DELETE FROM hourly WHERE date < ?`).run(cutDate);
+  db.prepare(`DELETE FROM hourly_sweeps WHERE date < ?`).run(cutDate);
   db.prepare(`DELETE FROM live_obs WHERE ts < ?`).run(Date.now() - LIVE_RETENTION_MIN * 60_000);
   dayCache.delete(date);
   forgetOld();
@@ -366,6 +478,8 @@ if (import.meta.url === `file://${process.argv[1]}`) {
       history: hexHistory,
       live: liveRows,
       flight,
+      samples,
+      hourlyProfile,
       status: () => ({
         source: `adsb:${new URL(TEMPLATE).host}`,
         resolution: RES,
@@ -376,6 +490,8 @@ if (import.meta.url === `file://${process.argv[1]}`) {
         query_points: POINTS.length,
         collector: stats,
         live: { available: true, max_window_min: LIVE_RETENTION_MIN, sweep_every_s: SWEEP_EVERY_S },
+        samples: { available: true, max_window_min: LIVE_RETENTION_MIN },
+        hourly: { available: true, retention_days: RETENTION_DAYS },
         flight_lookup: { callsign: CALLSIGN_TEMPLATE ? new URL(CALLSIGN_TEMPLATE).host : "last-sweep", hex: HEX_TEMPLATE ? new URL(HEX_TEMPLATE).host : "last-sweep" },
       }),
     },

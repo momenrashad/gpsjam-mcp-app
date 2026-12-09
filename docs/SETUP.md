@@ -139,6 +139,10 @@ The scheduler syncs the daily history every `GPSJAM_SYNC_INTERVAL_MIN` minutes. 
 - **MCP Events subscribers**: clients that support the Events extension subscribe with `events/subscribe` (webhook) or `events/poll`.
 - **Polling**: agents can call `jam_events_since`.
 
+**Forecast alerts.** Each check also forecasts every watched area for the next `GPSJAM_FORECAST_HOURS` hours (default 6; 0 turns it off) and fires `forecast.risk_rising` when the chance of medium or high interference reaches `GPSJAM_FORECAST_THRESHOLD` (default 0.5) while the area is not already in alert. The hourly history the forecast learns from starts when this version of the feed is deployed, so for the first days the reliability is `low` and the forecast mostly follows what is active now.
+
+**Area context.** `area_context` lists published GNSS advisories near a hotspot. To add your own items (for example EASA conflict-zone bulletins), mount a JSON file in the app container and set `GPSJAM_CONTEXT_FILE` to its path; the format is `cli/internal/cli/jam_context.json`. To include live GNSS NOTAMs, set `GPSJAM_NOTAM_URL_TEMPLATE` (with `{icao}`) and `GPSJAM_NOTAM_HEADERS`, e.g. the FAA NOTAM API with your `client_id` and `client_secret`. Context is never attribution.
+
 ## 7. API discovery and reprinting with cli-printing-press
 
 The data layer is printed, not hand-written, so you can re-run discovery against the real APIs and reprint.

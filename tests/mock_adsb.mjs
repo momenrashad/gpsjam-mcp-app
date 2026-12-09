@@ -15,7 +15,7 @@ for (let i = 0; i < 4000; i++) {
   const hex = (0x400000 + i).toString(16);
   const flight = `MCK${i}`.padEnd(8);
   if (inZone && i % 50 === 0) fleet.push({ hex, flight, type: "adsb_icao", lastPosition: { lat, lon, seen_pos: 20 } });
-  else fleet.push({ hex, flight, gs: 440, track: (i * 37) % 360, alt_baro: 35000, type: i % 17 === 0 ? "mlat" : "adsb_icao", lat, lon, seen_pos: 1, nac_p: inZone && rnd() < 0.7 ? Math.floor(rnd() * 5) : 9 + (i % 2) });
+  else fleet.push({ hex, flight, gs: 440, track: (i * 37) % 360, alt_baro: 35000, alt_geom: 35200, nic: 8, type: i % 17 === 0 ? "mlat" : "adsb_icao", lat, lon, seen_pos: 1, nac_p: inZone && rnd() < 0.7 ? Math.floor(rnd() * 5) : 9 + (i % 2) });
 }
 let calls = 0;
 http.createServer((req, res) => {

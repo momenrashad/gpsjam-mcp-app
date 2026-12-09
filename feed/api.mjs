@@ -28,6 +28,56 @@ export function makeRow(h3, good, bad, date, samples) {
   };
 }
 
+/**
+ * Hour-of-day profile per hex from hourly rows { date, hour, h3, obs, bad } and the
+ * hours that had sweeps { date, hour }. A hex-hour is active at >= 2% bad, high above 10%.
+ */
+export function profileFrom(rows, sweeps, { w, s, e, n, minObs, centre, halfLifeDays = 7 }) {
+  const lastDate = sweeps.length ? sweeps.at(-1).date : null;
+  const weight = (date) => (lastDate ? 0.5 ** ((Date.parse(lastDate) - Date.parse(date)) / 86_400_000 / halfLifeDays) : 1);
+  const hexes = new Map();
+  const daysSeen = new Set();
+  for (const r of rows) {
+    const [lat, lon] = centre(r.h3);
+    if (lon < w || lat < s || lon > e || lat > n) continue;
+    const obs = Number(r.obs), bad = Number(r.bad);
+    if (obs < minObs) continue;
+    daysSeen.add(r.date);
+    let h = hexes.get(r.h3);
+    if (!h) {
+      h = { h3: r.h3, lat: +lat.toFixed(4), lon: +lon.toFixed(4), observed: Array(24).fill(0), active: Array(24).fill(0), high: Array(24).fill(0), observed_w: Array(24).fill(0), active_w: Array(24).fill(0), high_w: Array(24).fill(0), days: new Set(), active_days: new Set(), last_active: null };
+      hexes.set(r.h3, h);
+    }
+    const pct = (100 * bad) / obs;
+    const wt = weight(r.date);
+    h.observed[r.hour]++;
+    h.observed_w[r.hour] += wt;
+    h.days.add(r.date);
+    if (pct >= 2) {
+      h.active[r.hour]++;
+      h.active_w[r.hour] += wt;
+      h.active_days.add(r.date);
+      const at = `${r.date}T${String(r.hour).padStart(2, "0")}:00:00Z`;
+      if (!h.last_active || at > h.last_active) h.last_active = at;
+    }
+    if (pct > 10) { h.high[r.hour]++; h.high_w[r.hour] += wt; }
+  }
+  const allDates = [...new Set(sweeps.map((x) => x.date))].sort();
+  return {
+    from: allDates[0] ?? null,
+    to: allDates.at(-1) ?? null,
+    days: allDates.length,
+    hours_with_sweeps: sweeps.length,
+    first_hour: sweeps.length ? `${sweeps[0].date}T${String(sweeps[0].hour).padStart(2, "0")}:00:00Z` : null,
+    min_obs: minObs,
+    half_life_days: halfLifeDays,
+    hexes: [...hexes.values()].map((h) => {
+      const r4 = (a) => a.map((x) => +x.toFixed(4));
+      return { ...h, observed_w: r4(h.observed_w), active_w: r4(h.active_w), high_w: r4(h.high_w), days: h.days.size, active_days: h.active_days.size };
+    }),
+  };
+}
+
 const LEVEL_RANK = { low: 0, medium: 1, high: 2 };
 const inBbox = (r, b) => r.lon >= b[0] && r.lat >= b[1] && r.lon <= b[2] && r.lat <= b[3];
 function httpErr(status, message) { const e = new Error(message); e.status = status; return e; }
@@ -63,6 +113,8 @@ function filterRows(rows, q, regions) {
  *   history?(h3, from, to): row[]           optional fast path
  *   live?(windowMin): { from, to, sweeps, rows }   optional rolling window (/v1/live)
  *   flight?({ callsign, hex, windowMin }): Promise<{ source, aircraft: [...], note? }>   optional live flight lookup (/v1/flight)
+ *   samples?({ windowMin, bbox, limit }): { from, to, sweeps, total, samples: [...] }   optional per-aircraft rows (/v1/samples)
+ *   hourlyProfile?({ bbox, days, minObs }): { from, to, days, hexes: [...] }          optional hour-of-day profile (/v1/hourly/profile)
  *   dev?: { [path]: () => object }          extra POST endpoints (dev only)
  * }
  */
@@ -112,6 +164,24 @@ export function serve(backend, { port = 8787, apiKey = "", regions = REGIONS, la
       const windowMin = Math.min(Math.max(1, Number(q.get("window_min") || 15) || 15), 360);
       const r = await backend.flight({ callsign, hex, windowMin });
       return { query: callsign || hex, fetched_at: new Date().toISOString(), nacp_bad_below: backend.status().nacp_bad_below ?? 8, ...r };
+    }
+    if (p === "/v1/samples") {
+      if (!backend.samples) throw httpErr(404, "this feed has no per-aircraft samples");
+      const max = backend.status().samples?.max_window_min ?? backend.status().live?.max_window_min ?? 360;
+      const windowMin = Number(q.get("window_min") || 60);
+      if (!Number.isFinite(windowMin) || windowMin <= 0 || windowMin > max) throw httpErr(400, `window_min must be between 1 and ${max}`);
+      const bbox = q.get("bbox") ? parseBbox(q.get("bbox")) : undefined;
+      const limit = Math.min(Math.max(1, Number(q.get("limit") || 50000) || 50000), 200000);
+      const r = await backend.samples({ windowMin, bbox, limit });
+      return { window_min: windowMin, nacp_bad_below: backend.status().nacp_bad_below ?? 8, limit, has_more: r.total > r.samples.length, ...r };
+    }
+    if (p === "/v1/hourly/profile") {
+      if (!backend.hourlyProfile) throw httpErr(404, "this feed has no hourly history");
+      const days = Math.min(Math.max(1, Number(q.get("days") || 28) || 28), 120);
+      const minObs = Math.max(1, Number(q.get("min_obs") || 3) || 3);
+      const bbox = q.get("bbox") ? parseBbox(q.get("bbox")) : undefined;
+      const halfLifeDays = Math.min(Math.max(0.5, Number(q.get("half_life_days") || 7) || 7), 60);
+      return { ...(await backend.hourlyProfile({ bbox, days, minObs, halfLifeDays })), lookback_days: days, thresholds: { active_pct: 2, high_pct: 10 } };
     }
     const m = p.match(/^\/v1\/interference\/([0-9a-f]{15})\/history$/);
     if (m) {
