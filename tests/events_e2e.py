@@ -34,6 +34,11 @@ class H(BaseHTTPRequestHandler):
 srv = HTTPServer(("127.0.0.1", 9911), H)
 threading.Thread(target=srv.serve_forever, daemon=True).start()
 
+# Forecast event: a watch over steady Kaliningrad jamming with a 95% threshold never
+# goes into alert, while its forecast for the next hours is near certain.
+fpoll = rpc("events/poll", {"name": "forecast.risk_rising", "arguments": {}, "cursor": None}, {"mcp-name": "forecast.risk_rising"})
+print(tool("watch_add", {"name": "Kaliningrad forecast", "center": "54.7,20.5", "radius_km": 150, "threshold": 95})["content"][0]["text"])
+
 # A watch over Crete, where the next synthetic day adds a hotspot.
 print(tool("watch_add", {"name": "Crete", "center": "35.3,24.8", "radius_km": 220, "threshold": 10})["content"][0]["text"])
 tool("jam_sync")
@@ -57,6 +62,11 @@ print("mcp webhook deliveries:", [(r[0], "sig ok" if r[1] else "SIG BAD") for r 
 print("generic webhook deliveries:", [(n, "sig ok" if v else "SIG BAD") for n, v in received["generic"]])
 ev = tool("jam_events_since", {"after_seq": 0})["content"][0]["text"]
 print(ev)
+fpoll2 = rpc("events/poll", {"name": "forecast.risk_rising", "arguments": {}, "cursor": fpoll["cursor"]}, {"mcp-name": "forecast.risk_rising"})
+fe = [e for e in fpoll2["events"] if e["data"]["watch_id"] == "kaliningrad-forecast"]
+assert fe and fe[0]["data"]["max_probability"] >= 0.5 and fe[0]["data"]["reliability"] in ("low", "medium", "high"), fpoll2
+print("poll forecast.risk_rising:", [(e["data"]["watch_id"], e["data"]["max_probability"], e["data"]["peak_hour_utc"], e["data"]["reliability"]) for e in fe])
+assert "forecast.risk_rising" in ev
 assert any(r[0] == "jamming.threshold_crossed" and r[1] for r in received["mcp"]), "no signed MCP webhook event"
 assert poll2["events"], "poll returned nothing"
 assert received["generic"] and all(v for _, v in received["generic"]), "generic webhook missing or bad signature"

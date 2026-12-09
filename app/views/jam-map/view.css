@@ -65,3 +65,6 @@ ul.jm-list { list-style: disc; }
 @keyframes jm-pulse { 50% { opacity: 0.35; } }
 @media (prefers-reduced-motion: reduce) { .jm-live { animation: none; } }
 .jm-note { color: #b27b00; }
+.jm-bar.low { fill: rgb(10, 172, 35); }
+.jm-bar.medium { fill: rgb(251, 179, 21); }
+.jm-bar.high { fill: rgb(220, 60, 61); }

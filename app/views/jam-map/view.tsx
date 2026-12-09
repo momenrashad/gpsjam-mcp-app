@@ -42,8 +42,34 @@ interface FlightData {
   recent_track: { ts: string; lat: number; lon: number; bad: boolean }[];
   others: number;
 }
+interface ForecastData {
+  start: string;
+  hours: number;
+  reliability: string;
+  reliability_note: string;
+  hourly_history_days: number;
+  peak?: { hour_utc: string; max_p_active: number; risk: string };
+  series: { hour_utc: string; max_p_active: number; max_p_high: number; expected_active_hexes: number; risk: string }[];
+  route?: { depart_utc: string; arrive_utc: string; max_p_active: number; expected_minutes_in_interference: number; endpoints: { name: string; role: string; time_utc: string; p_active: number; risk: string }[] };
+}
+interface SourceEst { rank: number; lat: number; lon: number; error_radius_km: number; confidence: string; near?: string; region?: string; hexes: number; high_hexes: number; type?: string; coverage_limited: boolean }
+interface FalsePos { lat: number; lon: number; aircraft: number }
+interface Pattern { rank: number; kind: string; summary: string; lat: number; lon: number; near?: string; region?: string }
+interface AnalysisData {
+  kind: "interference_type" | "source_estimate" | "pattern";
+  verdict?: string;
+  confidence?: string;
+  reason?: string;
+  sources?: SourceEst[];
+  false_positions?: FalsePos[];
+  patterns?: Pattern[];
+  indicators?: Record<string, number>;
+  caveat: string;
+}
 interface MapData {
-  mode: "current" | "hotspots" | "route" | "airport" | "flight";
+  mode: "current" | "hotspots" | "route" | "airport" | "flight" | "forecast" | "analysis";
+  forecast?: ForecastData;
+  analysis?: AnalysisData;
   title: string;
   area: string;
   date: string;
@@ -76,6 +102,10 @@ const LEVEL_RGB: Record<string, [number, number, number]> = {
   none: [120, 120, 120],
 };
 const LEVEL_LABEL: Record<Level, string> = { low: "Low (<2%)", medium: "Medium (2-10%)", high: "High (>10%)" };
+// Forecast maps colour hexes by probability band instead.
+const CHANCE_LABEL: Record<Level, string> = { low: "Unlikely (<30%)", medium: "Possible (30-60%)", high: "Likely (≥60%)" };
+const RISK_CLASS: Record<string, string> = { likely: "high", possible: "medium", unlikely: "low", very_unlikely: "low" };
+const pct = (p: number) => `${Math.round(p * 100)}%`;
 
 const countries = feature(countriesTopo as any, (countriesTopo as any).objects.countries) as any;
 
@@ -98,7 +128,8 @@ function fitView(d: MapData) {
     const lons = pts.map((p) => p.lon), lats = pts.map((p) => p.lat);
     return [Math.min(...lons) - 1.5, Math.min(...lats) - 1, Math.max(...lons) + 1.5, Math.max(...lats) + 1] as [number, number, number, number];
   }
-  const pts = d.route?.samples.length ? d.route.samples : d.hexes.filter((h) => h.level !== "low");
+  const marks = [...(d.analysis?.sources ?? []), ...(d.analysis?.patterns ?? []), ...(d.analysis?.false_positions ?? [])];
+  const pts = d.route?.samples.length ? d.route.samples : [...marks, ...d.hexes.filter((h) => h.level !== "low")];
   let b = d.bbox && d.bbox[0] > -180 ? d.bbox : undefined;
   if (pts.length) {
     const lons = pts.map((p) => p.lon), lats = pts.map((p) => p.lat);
@@ -191,6 +222,94 @@ function useLayers(d: MapData | undefined, selected: string | undefined, onPick:
           getColor: (x) => [...(LEVEL_RGB[x.to.level] ?? LEVEL_RGB.none), 255] as [number, number, number, number],
           getWidth: 4,
           widthUnits: "pixels",
+        })
+      );
+    }
+    const src = d.analysis?.sources ?? [];
+    if (src.length) {
+      layers.push(
+        new ScatterplotLayer<SourceEst>({
+          id: "source-error",
+          data: src,
+          getPosition: (x) => [x.lon, x.lat],
+          getRadius: (x) => x.error_radius_km * 1000,
+          filled: true,
+          stroked: true,
+          getFillColor: [120, 40, 200, 40],
+          getLineColor: [120, 40, 200, 230],
+          getLineWidth: 2,
+          lineWidthUnits: "pixels",
+        }),
+        new ScatterplotLayer<SourceEst>({
+          id: "source",
+          data: src,
+          getPosition: (x) => [x.lon, x.lat],
+          getRadius: 6,
+          radiusUnits: "pixels",
+          getFillColor: [120, 40, 200, 255],
+          getLineColor: [255, 255, 255, 255],
+          stroked: true,
+          lineWidthMinPixels: 2,
+        }),
+        new TextLayer<SourceEst>({
+          id: "source-labels",
+          data: src,
+          getPosition: (x) => [x.lon, x.lat],
+          getText: (x) => `S${x.rank} ±${x.error_radius_km} km`,
+          characterSet: "auto",
+          getSize: 12,
+          getColor: [20, 20, 20, 255],
+          background: true,
+          getBackgroundColor: [255, 255, 255, 220],
+          backgroundPadding: [3, 1],
+          getPixelOffset: [0, -18],
+          fontWeight: 600,
+        })
+      );
+    }
+    const fps = d.analysis?.false_positions ?? [];
+    if (fps.length) {
+      layers.push(
+        new ScatterplotLayer<FalsePos>({
+          id: "false-positions",
+          data: fps,
+          getPosition: (x) => [x.lon, x.lat],
+          getRadius: (x) => 6 + Math.sqrt(x.aircraft) * 2,
+          radiusUnits: "pixels",
+          getFillColor: [120, 40, 200, 220],
+          getLineColor: [255, 255, 255, 255],
+          stroked: true,
+          lineWidthMinPixels: 2,
+        }),
+        new TextLayer<FalsePos>({
+          id: "false-position-labels",
+          data: fps,
+          getPosition: (x) => [x.lon, x.lat],
+          getText: (x) => `False position: ${x.aircraft} aircraft`,
+          getSize: 12,
+          getColor: [20, 20, 20, 255],
+          background: true,
+          getBackgroundColor: [255, 255, 255, 220],
+          backgroundPadding: [3, 1],
+          getPixelOffset: [0, -18],
+          fontWeight: 600,
+        })
+      );
+    }
+    const pats = d.analysis?.patterns ?? [];
+    if (pats.length) {
+      layers.push(
+        new TextLayer<Pattern>({
+          id: "pattern-labels",
+          data: pats,
+          getPosition: (x) => [x.lon, x.lat],
+          getText: (x) => `${x.rank} ${x.kind}`,
+          getSize: 13,
+          getColor: [20, 20, 20, 255],
+          background: true,
+          getBackgroundColor: [255, 255, 255, 230],
+          backgroundPadding: [4, 2],
+          fontWeight: 600,
         })
       );
     }
@@ -454,29 +573,35 @@ export default function JamMap() {
         <div className="jm-body">
           <div className="jm-map" ref={container} role="img" aria-label={`Map of GPS interference hexes for ${d.area}`} />
           <aside className="jm-side">
-            <ul className="jm-legend" aria-label="Levels: share of aircraft with bad GPS integrity">
+            <ul className="jm-legend" aria-label={d.forecast ? "Chance of medium or high interference" : "Levels: share of aircraft with bad GPS integrity"}>
               {(["high", "medium", "low"] as Level[]).map((l) => (
                 <li key={l}>
                   <span className={`jm-sw ${l}`} />
-                  <span>{LEVEL_LABEL[l]}</span>
-                  <b>{d.counts?.[l] ?? d.hexes.filter((h) => h.level === l).length}</b>
+                  <span>{(d.forecast ? CHANCE_LABEL : LEVEL_LABEL)[l]}</span>
+                  {d.hexes.length > 0 && <b>{d.counts?.[l] ?? d.hexes.filter((h) => h.level === l).length}</b>}
                 </li>
               ))}
             </ul>
             {d.route && (
               <section className="jm-card">
                 <h3>Route {d.route.names.join(" → ")}</h3>
-                <p><b className={`jm-risk ${d.route.risk}`}>Risk: {d.route.risk}</b> · {d.route.affected_route_pct}% of {d.route.length_km} km affected</p>
+                {d.forecast?.route ? (
+                  <p><b className={`jm-risk ${RISK_CLASS[d.route.risk] ?? ""}`}>Chance: {pct(d.forecast.route.max_p_active)} ({d.route.risk.replace("_", " ")})</b> · about {d.forecast.route.expected_minutes_in_interference} min expected in interference over {d.route.length_km} km</p>
+                ) : (
+                  <p><b className={`jm-risk ${d.route.risk}`}>Risk: {d.route.risk}</b> · {d.route.affected_route_pct}% of {d.route.length_km} km affected</p>
+                )}
                 {d.route.segments.length > 0 && (
                   <ul className="jm-list">
                     {d.route.segments.map((s: any, i: number) => (
-                      <li key={i}>km {s.from_km}–{s.to_km}: {s.level}, max {s.max_bad_pct}%</li>
+                      <li key={i}>km {s.from_km}–{s.to_km}: {String(s.level).replace("_", " ")}, max {s.max_bad_pct}%{d.forecast ? " chance" : ""}</li>
                     ))}
                   </ul>
                 )}
-                <p className="jm-sub">Last days: {d.route.daily.map((x) => `${x.date.slice(5)} ${x.affected_route_pct}%`).join(" · ")}</p>
+                {d.route.daily.length > 0 && <p className="jm-sub">Last days: {d.route.daily.map((x) => `${x.date.slice(5)} ${x.affected_route_pct}%`).join(" · ")}</p>}
               </section>
             )}
+            {d.forecast && <ForecastCard f={d.forecast} />}
+            {d.analysis && <AnalysisCard a={d.analysis} />}
             {d.airport && <AirportCard a={d.airport} />}
             {d.flight && <FlightCard f={d.flight} />}
             {d.hotspots && (
@@ -496,7 +621,11 @@ export default function JamMap() {
                 <>
                   <h3>Hex {selected.h3}</h3>
                   <p>
-                    <b>{LEVEL_LABEL[selected.level]}</b>: {selected.bad_pct}% ({selected.bad_aircraft} of {selected.aircraft} aircraft)
+                    {d.forecast ? (
+                      <><b>{CHANCE_LABEL[selected.level]}</b>: {selected.bad_pct}% chance at its peak hour</>
+                    ) : (
+                      <><b>{LEVEL_LABEL[selected.level]}</b>: {selected.bad_pct}% ({selected.bad_aircraft} of {selected.aircraft} aircraft)</>
+                    )}
                   </p>
                   {history.isPending && <p className="jm-sub">Loading 30-day history…</p>}
                   {hist && <Spark days={hist} />}
@@ -505,7 +634,13 @@ export default function JamMap() {
                 <p className="jm-sub">Click a hex for its 30-day history.{d.live ? " Live counts are small: one bad aircraft can make a hex high." : ""}</p>
               )}
             </section>
-            <p className="jm-foot">Interference indicator from ADS-B position integrity, not proof of jamming.</p>
+            <p className="jm-foot">
+              {d.forecast
+                ? "Probability from past patterns and the current state, not a confirmation."
+                : d.analysis
+                  ? "Inferred from ADS-B reports. It does not identify the transmitter or who operates it."
+                  : "Interference indicator from ADS-B position integrity, not proof of jamming."}
+            </p>
           </aside>
         </div>
       </div>
@@ -564,9 +699,106 @@ function FlightCard({ f }: { f: FlightData }) {
 }
 
 function tooltip({ object, layer }: any) {
-  if (!object || layer?.id !== "hexes") return null;
+  if (!object) return null;
+  if (layer?.id === "source" || layer?.id === "source-error") {
+    const x = object as SourceEst;
+    return { text: `Estimated source ${x.rank}: ${x.lat}, ${x.lon}\n±${x.error_radius_km} km (${x.confidence} confidence)${x.near ? `\n${x.near}` : ""}` };
+  }
+  if (layer?.id === "false-positions") return { text: `Spoofed aircraft were reported here (${(object as FalsePos).aircraft}), not their real position` };
+  if (layer?.id !== "hexes") return null;
   const h = object as Hex;
+  if (!h.aircraft && !h.bad_aircraft) return { text: `${CHANCE_LABEL[h.level]}\n${h.bad_pct}% chance at peak` };
   return { text: `${LEVEL_LABEL[h.level]}\n${h.bad_pct}% of ${h.aircraft} aircraft` };
+}
+
+const VERDICT_LABEL: Record<string, string> = { jamming: "Jamming", spoofing: "Spoofing", mixed: "Jamming and spoofing", none: "No interference", insufficient_data: "Not enough data" };
+const VERDICT_CLASS: Record<string, string> = { spoofing: "high", mixed: "high", jamming: "medium", none: "low" };
+
+function ForecastCard({ f }: { f: ForecastData }) {
+  const s = f.series;
+  const w = 260, h = 64, pad = 4;
+  const bw = s.length ? (w - 2 * pad) / s.length : 0;
+  return (
+    <section className="jm-card">
+      <h3>Forecast</h3>
+      <p>
+        <b className={`jm-risk ${f.reliability === "high" ? "low" : f.reliability === "medium" ? "medium" : "high"}`}>Reliability: {f.reliability}</b>
+      </p>
+      <p className="jm-sub">{f.reliability_note}</p>
+      {f.route && (
+        <ul className="jm-list">
+          {f.route.endpoints.map((e) => (
+            <li key={e.role}>{e.role === "departure" ? "Departure" : "Arrival"} {e.name} at {e.time_utc.slice(11, 16)} UTC: {pct(e.p_active)}</li>
+          ))}
+        </ul>
+      )}
+      {f.peak && <p>Highest: {pct(f.peak.max_p_active)} at {f.peak.hour_utc.slice(11, 16)} UTC</p>}
+      {s.length > 0 && (
+        <>
+          <svg viewBox={`0 0 ${w} ${h}`} width="100%" height={h} preserveAspectRatio="none" role="img" aria-label="Highest chance of interference per hour">
+            <line x1={pad} x2={w - pad} y1={h - pad - 0.6 * (h - 2 * pad)} y2={h - pad - 0.6 * (h - 2 * pad)} className="jm-ref" />
+            {s.map((x, i) => {
+              const bh = x.max_p_active * (h - 2 * pad);
+              return (
+                <rect key={x.hour_utc} x={pad + i * bw + 1} y={h - pad - bh} width={Math.max(1, bw - 2)} height={bh} className={`jm-bar ${RISK_CLASS[x.risk] ?? "low"}`}>
+                  <title>{`${x.hour_utc.slice(11, 16)} UTC: ${pct(x.max_p_active)}`}</title>
+                </rect>
+              );
+            })}
+          </svg>
+          <p className="jm-sub">Highest chance per hour from {s[0].hour_utc.slice(11, 16)} UTC · dashed line = 60%</p>
+        </>
+      )}
+    </section>
+  );
+}
+
+function AnalysisCard({ a }: { a: AnalysisData }) {
+  return (
+    <section className="jm-card">
+      {a.kind === "interference_type" && (
+        <>
+          <h3>Jamming or spoofing</h3>
+          <p><b className={`jm-risk ${VERDICT_CLASS[a.verdict ?? ""] ?? ""}`}>{VERDICT_LABEL[a.verdict ?? ""] ?? a.verdict}</b>{a.confidence && a.confidence !== "n/a" ? ` · ${a.confidence} confidence` : ""}</p>
+          <p className="jm-sub">{a.reason}</p>
+          {a.indicators && (
+            <ul className="jm-list">
+              <li>Lost integrity: {a.indicators.integrity_loss}</li>
+              <li>Impossible position jumps: {a.indicators.position_jump}</li>
+              <li>GNSS vs barometric altitude split: {a.indicators.altitude_split}</li>
+              <li>Reported on top of other aircraft: {a.indicators.colocated}</li>
+            </ul>
+          )}
+          {(a.false_positions ?? []).length > 0 && <p className="jm-sub">Purple dots: where spoofed aircraft were reported, not where they were.</p>}
+        </>
+      )}
+      {a.kind === "source_estimate" && (
+        <>
+          <h3>Estimated sources</h3>
+          {(a.sources ?? []).length === 0 && <p className="jm-sub">No interference cluster to locate.</p>}
+          <ol className="jm-list">
+            {(a.sources ?? []).map((x) => (
+              <li key={x.rank}>
+                {x.lat}, {x.lon} ±{x.error_radius_km} km ({x.confidence}){x.near ? `, ${x.near}` : ""}{x.type ? `, looks like ${x.type}` : ""}
+              </li>
+            ))}
+          </ol>
+          <p className="jm-sub">Circle: error radius. A location estimate, not an identification.</p>
+        </>
+      )}
+      {a.kind === "pattern" && (
+        <>
+          <h3>Patterns</h3>
+          <ol className="jm-list">
+            {(a.patterns ?? []).map((x) => (
+              <li key={x.rank}>{x.region ? `${x.region}: ` : ""}{x.summary}</li>
+            ))}
+          </ol>
+        </>
+      )}
+      <p className="jm-sub">{a.caveat}</p>
+    </section>
+  );
 }
 
 function Spark({ days }: { days: { date: string; bad_pct: number; level: string }[] }) {

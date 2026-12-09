@@ -52,6 +52,13 @@ func (s *Store) migrateExtras(ctx context.Context, conn *sql.Conn) error {
 			area_bad_pct REAL NOT NULL,
 			updated_at TEXT NOT NULL
 		)`,
+		`CREATE TABLE IF NOT EXISTS jam_forecast_state (
+			watch_id TEXT PRIMARY KEY,
+			state TEXT NOT NULL,
+			max_p REAL NOT NULL,
+			peak_hour TEXT NOT NULL,
+			updated_at TEXT NOT NULL
+		)`,
 		`CREATE TABLE IF NOT EXISTS jam_event (
 			seq INTEGER PRIMARY KEY AUTOINCREMENT,
 			id TEXT NOT NULL UNIQUE,

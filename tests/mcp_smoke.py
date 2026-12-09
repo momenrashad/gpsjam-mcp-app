@@ -6,7 +6,7 @@ ok = lambda m: print("PASS", m)
 
 rpc("initialize", {"protocolVersion": "2025-11-25", "capabilities": {}, "clientInfo": {"name": "smoke", "version": "1"}})
 tools = {t["name"]: t for t in rpc("tools/list")["tools"]}
-expected = {"airport_status", "flight_check", "jam_status", "jam_current", "jam_hotspots", "jam_trend", "jam_history", "route_exposure", "watch_add", "watch_list", "watch_remove", "jam_events_since", "jam_sync", "hex_history"}
+expected = {"spoofing_vs_jamming", "source_estimate", "jam_pattern", "area_context", "jam_forecast", "route_forecast", "airport_status", "flight_check", "jam_status", "jam_current", "jam_hotspots", "jam_trend", "jam_history", "route_exposure", "watch_add", "watch_list", "watch_remove", "jam_events_since", "jam_sync", "hex_history"}
 assert expected <= set(tools), expected - set(tools)
 assert tools["hex_history"]["_meta"]["ui"]["visibility"] == ["app"], tools["hex_history"]["_meta"]
 assert tools["jam_current"]["_meta"]["ui"]["resourceUri"].startswith("ui://"), tools["jam_current"]["_meta"]
@@ -69,6 +69,54 @@ r = tool("map_refresh", {"mode": "flight", "callsign": "SYN101"})
 assert r["structuredContent"]["flight"]["verdict"] == "approaching"
 ok("map_refresh flight")
 
+# Cause analysis (synthetic: east-med spoofing, baltic steady jamming, crimea moving, iraq-iran intermittent)
+r = tool("spoofing_vs_jamming", {"bbox": "32,31,38,36.5"})
+a = r["structuredContent"]["analysis"]
+assert r["structuredContent"]["mode"] == "analysis" and a["verdict"] == "spoofing" and a["false_positions"], a
+fp0 = a["false_positions"][0]; assert abs(fp0["lat"] - 33.82) < 0.1 and abs(fp0["lon"] - 35.49) < 0.1, fp0
+assert "who is behind" not in r["content"][0]["text"].lower() and "does not identify" in r["content"][0]["text"]
+ok("spoofing_vs_jamming Levant: " + r["content"][0]["text"].splitlines()[0])
+r = tool("spoofing_vs_jamming", {"region": "baltic"})
+assert r["structuredContent"]["analysis"]["verdict"] == "jamming", r["structuredContent"]["analysis"]
+ok("spoofing_vs_jamming baltic: " + r["content"][0]["text"].splitlines()[0])
+r = tool("source_estimate", {"region": "baltic"})
+srcs = r["structuredContent"]["analysis"]["sources"]
+kal = min(srcs, key=lambda s: abs(s["lat"] - 54.7) + abs(s["lon"] - 20.5))
+import math
+km = 6371 * 2 * math.asin(math.sqrt(math.sin(math.radians(kal["lat"] - 54.7) / 2) ** 2 + math.cos(math.radians(54.7)) * math.cos(math.radians(kal["lat"])) * math.sin(math.radians(kal["lon"] - 20.5) / 2) ** 2))
+assert km <= kal["error_radius_km"], (kal, km)
+ok(f"source_estimate baltic: synthetic source within {km:.0f} km (error circle {kal['error_radius_km']} km): " + r["content"][0]["text"].splitlines()[1])
+r = tool("jam_pattern", {"region": "black-sea"})
+pats = r["structuredContent"]["analysis"]["patterns"]; assert pats[0]["kind"] == "moving" and pats[0]["drift_heading"] in ("E", "NE", "SE"), pats[0]
+ok("jam_pattern black-sea: " + r["content"][0]["text"].splitlines()[1])
+r = tool("jam_pattern", {"region": "middle-east"})
+assert r["structuredContent"]["analysis"]["patterns"][0]["kind"] == "intermittent"
+ok("jam_pattern middle-east: " + r["content"][0]["text"].splitlines()[1][:150])
+r = tool("area_context", {"point": "54.7,20.5", "radius_km": 100})
+t = r["content"][0]["text"]; assert "EASA" in t and "do not identify who" in t, t
+ok("area_context Kaliningrad: " + t.splitlines()[1][:120])
+
+# Forecast (synthetic: gulf-of-finland is active 18-06 UTC only)
+import datetime
+tomorrow = (datetime.datetime.now(datetime.UTC) + datetime.timedelta(days=1)).strftime("%Y-%m-%d")
+night = tool("jam_forecast", {"bbox": "24,58.5,31,61.5", "start": f"{tomorrow}T21:00Z", "hours": 2})["structuredContent"]
+day = tool("jam_forecast", {"bbox": "24,58.5,31,61.5", "start": f"{tomorrow}T12:00Z", "hours": 2})["structuredContent"]
+assert night["mode"] == "forecast" and night["forecast"]["reliability"] in ("low", "medium", "high")
+assert night["forecast"]["peak"]["max_p_active"] > 0.6 > day["forecast"]["peak"]["max_p_active"], (night["forecast"]["peak"], day["forecast"]["peak"])
+ok(f"jam_forecast gulf of finland: 21h {night['forecast']['peak']['max_p_active']} vs 12h {day['forecast']['peak']['max_p_active']}, reliability {night['forecast']['reliability']}")
+r = tool("jam_forecast", {"airport": "KGD", "hours": 3})
+assert "Reliability" in r["content"][0]["text"]
+ok("jam_forecast KGD: " + r["content"][0]["text"].splitlines()[0])
+r = tool("route_forecast", {"airports": "HEL,RIX", "depart": f"{tomorrow}T21:00Z"})
+rf = r["structuredContent"]; assert rf["mode"] == "route" and rf["forecast"]["route"]["endpoints"][0]["name"] == "HEL" and rf["route"]["samples"], rf["forecast"]
+ok("route_forecast HEL-RIX: " + r["content"][0]["text"].splitlines()[0])
+r = rpc("tools/call", {"name": "route_forecast", "arguments": {"airports": "HEL,RIX", "depart": "2020-01-01T00:00Z"}})
+assert r.get("isError") and "past" in r["content"][0]["text"], r
+ok("route_forecast rejects a past departure")
+r = tool("watch_add", {"name": "Vilnius airport", "airport": "VNO", "threshold": 10})
+assert "Vilnius airport" in r["content"][0]["text"]; tool("watch_remove", {"id": "vilnius-airport"})
+ok("watch_add with an airport code")
+
 r = tool("jam_history", {"region": "east-med", "from": "2026-12-01"})
 ok("jam_history: " + r["content"][0]["text"][:120])
 r = tool("watch_add", {"name": "Cyprus FIR", "bbox": "31,33,36,36.5", "threshold": 10})
@@ -93,7 +141,9 @@ body = json.loads(r["contents"][0]["text"]); ok(f"area resource: state={body['wa
 # Skills extension
 sk = rpc("skills/list")["skills"]
 ok("skills/list: " + ", ".join(s["frontmatter"]["name"] for s in sk))
-assert "preflight-briefing" in [s["frontmatter"]["name"] for s in sk]
+assert {"preflight-briefing", "jamming-cause-analysis", "jamming-forecast"} <= {s["frontmatter"]["name"] for s in sk}
+r = rpc("resources/read", {"uri": "skill://jamming-cause-analysis/SKILL.md"})
+assert "Never say or imply who is behind" in r["contents"][0]["text"]; ok("read skill://jamming-cause-analysis/SKILL.md")
 r = rpc("resources/read", {"uri": "skill://preflight-briefing/SKILL.md"})
 t = r["contents"][0]["text"]; assert "airport_status" in t and "route_exposure" in t and "NOT AN OFFICIAL NOTAM" in t
 ok("read skill://preflight-briefing/SKILL.md")
@@ -102,13 +152,14 @@ assert "route_exposure" in r["contents"][0]["text"]; ok("read skill://route-risk
 
 # Prompts
 pr = [p["name"] for p in rpc("prompts/list")["prompts"]]
-assert "preflight-briefing" in pr, pr
+assert {"preflight-briefing", "jamming-cause-analysis", "jamming-forecast"} <= set(pr), pr
 g = rpc("prompts/get", {"name": "preflight-briefing", "arguments": {"route": "EFHK,EVRA", "alternates": "EYVI"}})
 assert "airport_status" in g["messages"][0]["content"]["text"]
 ok("prompts: " + ", ".join(pr))
 
 # Events extension
 ev = rpc("events/list")["events"]
+assert "forecast.risk_rising" in [e["name"] for e in ev], ev
 ok("events/list: " + ", ".join(f"{e['name']} {e['delivery']}" for e in ev))
 p = rpc("events/poll", {"name": "jamming.threshold_crossed", "arguments": {}, "cursor": None}, {"mcp-name": "jamming.threshold_crossed", "mcp-method": "events/poll"})
 ok(f"events/poll bootstrap: cursor={p['cursor']} events={len(p['events'])} nextPollMs={p.get('nextPollMs')}")

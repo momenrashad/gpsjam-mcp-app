@@ -21,6 +21,7 @@ Produces a brief a duty officer can read in under a minute.
 - **New hotspots**: every hotspot with `status: new`, with location, region, hexes (high hexes), max %, first seen.
 - **Persistent hotspots**: one line each, with direction from `jam_trend` (rising / steady / falling and % vs 7-day baseline).
 - **Alerts in the last 24 h**: from `jam_events_since`, or "none".
+- **Next 12 h** (optional): for the top hotspot region, `jam_forecast` highest chance and hour, with its reliability.
 - **Caveat** (always): "Interference indicator from ADS-B position integrity. Low integrity can also come from spoofing or avionics faults; areas with few aircraft are less certain."
 
 ## Rules
@@ -28,3 +29,4 @@ Produces a brief a duty officer can read in under a minute.
 - Always give aircraft counts or hex counts with percentages, never a bare percentage.
 - Do not call an area "jammed" on one day of data with fewer than 10 aircraft per hex.
 - Dates are UTC days.
+- Never say who is behind interference.

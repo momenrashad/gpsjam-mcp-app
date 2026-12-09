@@ -80,6 +80,27 @@ export function registerEvents(server: MCPServer<any>) {
         ...liveFields,
       }),
     }),
+    "forecast.risk_rising": server.event({
+      name: "forecast.risk_rising",
+      description: "A watched area that is not in alert is forecast to reach the probability threshold (default 50%) of medium or high interference within the next hours. Carries the peak hour, probability and the forecast's reliability.",
+      inputSchema: watchFilter,
+      payloadSchema: z.object({
+        watch_id: z.string(),
+        watch_name: z.string(),
+        bbox,
+        max_probability: z.number().describe("Highest chance (0-1) of medium+ interference in any hex of the area"),
+        max_probability_high: z.number(),
+        peak_hour_utc: z.string(),
+        hours_ahead: z.number(),
+        horizon_hours: z.number(),
+        threshold: z.number(),
+        expected_risk: z.string().describe("likely, possible, unlikely or very_unlikely"),
+        reliability: z.string().describe("low, medium or high, from days of hourly history"),
+        reliability_note: z.string(),
+        hourly_history_days: z.number(),
+        top_hexes: z.array(z.record(z.string(), z.any())),
+      }),
+    }),
     "data.feed_stale": server.event({
       name: "data.feed_stale",
       description: "The upstream interference feed missed its daily refresh.",
@@ -111,6 +132,9 @@ export interface SchedulerOptions {
   /** How often to re-check alerts against the live window, in seconds (0 = only with each sync). */
   liveCheckSec: number;
   liveMinAircraft: number;
+  /** Fire forecast.risk_rising for the next N hours (0 = off). */
+  forecastHours: number;
+  forecastThreshold: number;
 }
 
 export class Scheduler {
@@ -154,6 +178,8 @@ export class Scheduler {
           stale_after_hours: process.env.GPSJAM_STALE_AFTER_HOURS,
           window_min: this.opts.liveWindowMin || undefined,
           live_min_aircraft: this.opts.liveWindowMin ? this.opts.liveMinAircraft : undefined,
+          forecast_hours: this.opts.forecastHours || undefined,
+          forecast_threshold: this.opts.forecastHours ? this.opts.forecastThreshold : undefined,
         }),
       ])
     );

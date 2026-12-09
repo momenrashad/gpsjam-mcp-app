@@ -879,12 +879,12 @@ func newJamWatchCmd(flags *rootFlags) *cobra.Command {
 	var dbPath string
 	parent.PersistentFlags().StringVar(&dbPath, "db", "", "SQLite database file path")
 
-	var name, region, bbox, center string
+	var name, region, bbox, center, airport string
 	var radiusKm, threshold float64
 	var minAircraft, minHexes int
 	add := &cobra.Command{
 		Use:         "add",
-		Short:       "Add or replace a watched area (region, bbox, or centre + radius) with an alert threshold",
+		Short:       "Add or replace a watched area (region, bbox, airport, or centre + radius) with an alert threshold",
 		Example:     "  gpsjam-pp-cli watch add --name 'Helsinki approach' --center 60.3,24.9 --radius-km 150 --threshold 10",
 		Args:        cobra.NoArgs,
 		Annotations: jamLocalWrite(),
@@ -899,6 +899,16 @@ func newJamWatchCmd(flags *rootFlags) *cobra.Command {
 			}
 			defer db.Close()
 			var b [4]float64
+			if airport != "" {
+				ap, ok := jamLookupAirport(airport)
+				if !ok {
+					return notFoundErr(fmt.Errorf("unknown airport %s", strings.ToUpper(airport)))
+				}
+				center = fmt.Sprintf("%g,%g", ap.Lat, ap.Lon)
+				if !cmd.Flags().Changed("radius-km") || radiusKm <= 0 {
+					radiusKm = 100
+				}
+			}
 			switch {
 			case center != "":
 				var lat, lon float64
@@ -938,6 +948,7 @@ func newJamWatchCmd(flags *rootFlags) *cobra.Command {
 	add.Flags().StringVar(&region, "region", "", "Region id")
 	add.Flags().StringVar(&bbox, "bbox", "", "minLon,minLat,maxLon,maxLat")
 	add.Flags().StringVar(&center, "center", "", "Centre as lat,lon (use with --radius-km)")
+	add.Flags().StringVar(&airport, "airport", "", "ICAO or IATA airport code as the centre (radius default 100 km)")
 	add.Flags().Float64Var(&radiusKm, "radius-km", 0, "Radius around --center")
 	add.Flags().Float64Var(&threshold, "threshold", 10, "Alert when hexes exceed this % of bad aircraft")
 	add.Flags().IntVar(&minAircraft, "min-aircraft", 10, "Hexes need at least this many aircraft to count")
@@ -1014,12 +1025,14 @@ func jamRecordEvent(db *store.Store, id, name string, data map[string]any) (*jam
 func newJamCheckCmd(flags *rootFlags) *cobra.Command {
 	var dbPath string
 	var staleHours float64
-	var hotspotMinHexes, hotspotMinAircraft, minHistoryDays, windowMin, liveMinAircraft int
+	var hotspotMinHexes, hotspotMinAircraft, minHistoryDays, windowMin, liveMinAircraft, forecastHours, forecastMinDays int
+	var forecastThreshold float64
 	var atDate string
 	cmd := &cobra.Command{
 		Use:   "check",
 		Short: "Diff the latest stored day against watched areas and history, and record new events",
-		Long: "Detects jamming.threshold_crossed and jamming.cleared for each watched area, jamming.new_hotspot for clusters with no recent history, and data.feed_stale when the feed misses its refresh. " +
+		Long: "Detects jamming.threshold_crossed and jamming.cleared for each watched area, jamming.new_hotspot for clusters with no recent history, data.feed_stale when the feed misses its refresh, " +
+			"and with --forecast-hours, forecast.risk_rising when a watched area that is not in alert is forecast to reach --forecast-threshold. " +
 			"Events are deduplicated in the local store, so running check repeatedly only returns events that are new. Run history-sync first. " +
 			"With --window-min, watched areas and new hotspots are judged on the feed's live window of the last N minutes instead of the whole day, so alerts fire (and clear) within minutes; a watch whose area has no aircraft in the window keeps its state.",
 		Example:     "  gpsjam-pp-cli history-sync && gpsjam-pp-cli check\n  gpsjam-pp-cli check --window-min 15",
@@ -1158,6 +1171,63 @@ func newJamCheckCmd(flags *rootFlags) *cobra.Command {
 				}
 			}
 
+			// Forecast: a watched area whose chance of interference in the next
+			// hours rises above the threshold, while it is not already in alert.
+			if forecastHours > 0 && atDate == "" {
+				ws2, err := jamListWatches(db)
+				if err != nil {
+					return err
+				}
+				for _, w := range ws2 {
+					m, _, err := jamBuildForecastModel(ctx, flags, db, w.BBox, 28, 30)
+					if err != nil {
+						notes = append(notes, "forecast skipped: "+err.Error())
+						break
+					}
+					if m.HourlyDays() < forecastMinDays {
+						continue
+					}
+					start := m.nowAt.UTC().Truncate(time.Hour).Add(time.Hour)
+					series, _ := jamForecastArea(m, m.idsIn(w.BBox, nil, 0), start, forecastHours)
+					var peak jamForecastHour
+					for _, h := range series {
+						if h.MaxP > peak.MaxP || peak.Hour == "" {
+							peak = h
+						}
+					}
+					var prev string
+					_ = db.DB().QueryRow(`SELECT state FROM jam_forecast_state WHERE watch_id = ?`, w.ID).Scan(&prev)
+					st := prev
+					switch {
+					case w.State == "alert":
+						st = "alert"
+					case peak.MaxP >= forecastThreshold:
+						st = "rising"
+					case peak.MaxP < forecastThreshold-0.15 || st == "" || st == "alert":
+						st = "normal"
+					}
+					if st == "rising" && prev != "rising" {
+						rel, relNote := m.Reliability()
+						top := peak.Top
+						if len(top) > 3 {
+							top = top[:3]
+						}
+						data := map[string]any{
+							"watch_id": w.ID, "watch_name": w.Name, "bbox": w.BBox, "max_probability": peak.MaxP, "max_probability_high": peak.MaxPHigh,
+							"peak_hour_utc": peak.Hour, "hours_ahead": peak.LeadHours, "horizon_hours": forecastHours, "threshold": forecastThreshold,
+							"expected_risk": peak.Risk, "reliability": rel, "reliability_note": relNote, "hourly_history_days": m.HourlyDays(), "top_hexes": top,
+						}
+						if err := add(jamRecordEvent(db, fmt.Sprintf("forecast.risk_rising:%s:%s", w.ID, start.Format("2006-01-02T15")), "forecast.risk_rising", data)); err != nil {
+							return err
+						}
+					}
+					if _, err := db.DB().Exec(`INSERT OR REPLACE INTO jam_forecast_state (watch_id, state, max_p, peak_hour, updated_at) VALUES (?,?,?,?,?)`,
+						w.ID, st, peak.MaxP, peak.Hour, jamNow()); err != nil {
+						return err
+					}
+				}
+			}
+
 			// New hotspots anywhere in the feed. Skipped until there is enough
 			// history to tell new from persistent (a fresh install would
 			// otherwise call every existing hotspot new).
@@ -1260,6 +1330,9 @@ func newJamCheckCmd(flags *rootFlags) *cobra.Command {
 	cmd.Flags().IntVar(&hotspotMinAircraft, "hotspot-min-aircraft", 10, "Hexes need this many aircraft to count toward a new hotspot")
 	cmd.Flags().IntVar(&minHistoryDays, "min-history-days", 7, "Days of history needed before new-hotspot events fire")
 	cmd.Flags().IntVar(&windowMin, "window-min", 0, "Judge watches and new hotspots on the feed's live window of the last N minutes (0 = latest stored day)")
+	cmd.Flags().IntVar(&forecastHours, "forecast-hours", 0, "Also fire forecast.risk_rising when a watch's forecast for the next N hours reaches --forecast-threshold (0 = off)")
+	cmd.Flags().Float64Var(&forecastThreshold, "forecast-threshold", 0.5, "Probability (0-1) of medium+ interference that counts as rising risk")
+	cmd.Flags().IntVar(&forecastMinDays, "forecast-min-days", 1, "Days of hourly history needed before forecast events fire")
 	cmd.Flags().IntVar(&liveMinAircraft, "live-min-aircraft", jamLiveDefaultMinAircraft, "With --window-min, caps each watch's and the hotspot aircraft floor at this value (short windows see fewer aircraft)")
 	return cmd
 }

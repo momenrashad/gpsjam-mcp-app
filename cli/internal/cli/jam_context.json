@@ -1,0 +1,440 @@
+{
+ "_comment": "Public context for interference hotspots. Each item is a published advisory or listing with its source and date. Bounding boxes are approximate. Context only: none of this identifies who causes interference. Override or extend with GPSJAM_CONTEXT_FILE (same format); kind conflict_zone is supported for entries you add from EASA CZIBs or national advisories.",
+ "items": [
+  {
+   "id": "sib-baltic",
+   "kind": "gnss_advisory",
+   "name": "Baltic Sea: area named in EASA SIB 2022-02R4 on GNSS outages and alterations",
+   "bbox": [
+    9,
+    53,
+    31,
+    61
+   ],
+   "approximate": true,
+   "source": "EASA Safety Information Bulletin 2022-02R4",
+   "source_url": "https://ad.easa.europa.eu/blob/EASA_SIB_2022_02R4.pdf/SIB_2022-02R4_1",
+   "as_of": "2026-07-03"
+  },
+  {
+   "id": "sib-black-sea",
+   "kind": "gnss_advisory",
+   "name": "Black Sea: area named in EASA SIB 2022-02R4 on GNSS outages and alterations",
+   "bbox": [
+    27,
+    40.5,
+    42,
+    47.5
+   ],
+   "approximate": true,
+   "source": "EASA Safety Information Bulletin 2022-02R4",
+   "source_url": "https://ad.easa.europa.eu/blob/EASA_SIB_2022_02R4.pdf/SIB_2022-02R4_1",
+   "as_of": "2026-07-03"
+  },
+  {
+   "id": "sib-east-med",
+   "kind": "gnss_advisory",
+   "name": "South and eastern Mediterranean: area named in EASA SIB 2022-02R4 on GNSS outages and alterations",
+   "bbox": [
+    10,
+    29,
+    37,
+    38
+   ],
+   "approximate": true,
+   "source": "EASA Safety Information Bulletin 2022-02R4",
+   "source_url": "https://ad.easa.europa.eu/blob/EASA_SIB_2022_02R4.pdf/SIB_2022-02R4_1",
+   "as_of": "2026-07-03"
+  },
+  {
+   "id": "sib-middle-east",
+   "kind": "gnss_advisory",
+   "name": "Middle East: area named in EASA SIB 2022-02R4 on GNSS outages and alterations",
+   "bbox": [
+    34,
+    12,
+    63,
+    42
+   ],
+   "approximate": true,
+   "source": "EASA Safety Information Bulletin 2022-02R4",
+   "source_url": "https://ad.easa.europa.eu/blob/EASA_SIB_2022_02R4.pdf/SIB_2022-02R4_1",
+   "as_of": "2026-07-03"
+  },
+  {
+   "id": "sib-arctic",
+   "kind": "gnss_advisory",
+   "name": "Arctic area: area named in EASA SIB 2022-02R4 on GNSS outages and alterations",
+   "bbox": [
+    5,
+    66,
+    45,
+    75
+   ],
+   "approximate": true,
+   "source": "EASA Safety Information Bulletin 2022-02R4",
+   "source_url": "https://ad.easa.europa.eu/blob/EASA_SIB_2022_02R4.pdf/SIB_2022-02R4_1",
+   "as_of": "2026-07-03"
+  },
+  {
+   "id": "fir-eett",
+   "kind": "gnss_affected_fir",
+   "name": "Tallinn FIR (EETT): on EASA's list of FIRs with reported GNSS interference in the last 7 days",
+   "bbox": [
+    20.0,
+    57.5,
+    28.5,
+    60.0
+   ],
+   "approximate": true,
+   "source": "EASA list of impacted FIRs (last 7 days)",
+   "source_url": "https://www.easa.europa.eu/en/domains/air-operations/global-navigation-satellite-system-outages-and-alterations",
+   "as_of": "2026-10-14"
+  },
+  {
+   "id": "fir-evrr",
+   "kind": "gnss_affected_fir",
+   "name": "Riga FIR (EVRR): on EASA's list of FIRs with reported GNSS interference in the last 7 days",
+   "bbox": [
+    20.0,
+    55.6,
+    28.3,
+    58.1
+   ],
+   "approximate": true,
+   "source": "EASA list of impacted FIRs (last 7 days)",
+   "source_url": "https://www.easa.europa.eu/en/domains/air-operations/global-navigation-satellite-system-outages-and-alterations",
+   "as_of": "2026-10-14"
+  },
+  {
+   "id": "fir-eyvl",
+   "kind": "gnss_affected_fir",
+   "name": "Vilnius FIR (EYVL): on EASA's list of FIRs with reported GNSS interference in the last 7 days",
+   "bbox": [
+    20.9,
+    53.9,
+    26.9,
+    56.5
+   ],
+   "approximate": true,
+   "source": "EASA list of impacted FIRs (last 7 days)",
+   "source_url": "https://www.easa.europa.eu/en/domains/air-operations/global-navigation-satellite-system-outages-and-alterations",
+   "as_of": "2026-10-14"
+  },
+  {
+   "id": "fir-efin",
+   "kind": "gnss_affected_fir",
+   "name": "Helsinki FIR (EFIN): on EASA's list of FIRs with reported GNSS interference in the last 7 days",
+   "bbox": [
+    19.0,
+    59.5,
+    31.6,
+    70.1
+   ],
+   "approximate": true,
+   "source": "EASA list of impacted FIRs (last 7 days)",
+   "source_url": "https://www.easa.europa.eu/en/domains/air-operations/global-navigation-satellite-system-outages-and-alterations",
+   "as_of": "2026-10-14"
+  },
+  {
+   "id": "fir-epww",
+   "kind": "gnss_affected_fir",
+   "name": "Warszawa FIR (EPWW): on EASA's list of FIRs with reported GNSS interference in the last 7 days",
+   "bbox": [
+    14.1,
+    49.0,
+    24.2,
+    55.0
+   ],
+   "approximate": true,
+   "source": "EASA list of impacted FIRs (last 7 days)",
+   "source_url": "https://www.easa.europa.eu/en/domains/air-operations/global-navigation-satellite-system-outages-and-alterations",
+   "as_of": "2026-10-14"
+  },
+  {
+   "id": "fir-ulll",
+   "kind": "gnss_affected_fir",
+   "name": "Sankt-Peterburg FIR (ULLL): on EASA's list of FIRs with reported GNSS interference in the last 7 days",
+   "bbox": [
+    26.0,
+    56.0,
+    45.0,
+    66.0
+   ],
+   "approximate": true,
+   "source": "EASA list of impacted FIRs (last 7 days)",
+   "source_url": "https://www.easa.europa.eu/en/domains/air-operations/global-navigation-satellite-system-outages-and-alterations",
+   "as_of": "2026-10-14"
+  },
+  {
+   "id": "fir-ummv",
+   "kind": "gnss_affected_fir",
+   "name": "Minsk FIR (UMMV): on EASA's list of FIRs with reported GNSS interference in the last 7 days",
+   "bbox": [
+    23.2,
+    51.2,
+    32.8,
+    56.2
+   ],
+   "approximate": true,
+   "source": "EASA list of impacted FIRs (last 7 days)",
+   "source_url": "https://www.easa.europa.eu/en/domains/air-operations/global-navigation-satellite-system-outages-and-alterations",
+   "as_of": "2026-10-14"
+  },
+  {
+   "id": "fir-uuwv",
+   "kind": "gnss_affected_fir",
+   "name": "Moscow FIR (UUWV): on EASA's list of FIRs with reported GNSS interference in the last 7 days",
+   "bbox": [
+    30.0,
+    50.0,
+    48.0,
+    60.0
+   ],
+   "approximate": true,
+   "source": "EASA list of impacted FIRs (last 7 days)",
+   "source_url": "https://www.easa.europa.eu/en/domains/air-operations/global-navigation-satellite-system-outages-and-alterations",
+   "as_of": "2026-10-14"
+  },
+  {
+   "id": "fir-ltaa",
+   "kind": "gnss_affected_fir",
+   "name": "Ankara FIR (LTAA): on EASA's list of FIRs with reported GNSS interference in the last 7 days",
+   "bbox": [
+    26.0,
+    35.8,
+    45.0,
+    42.5
+   ],
+   "approximate": true,
+   "source": "EASA list of impacted FIRs (last 7 days)",
+   "source_url": "https://www.easa.europa.eu/en/domains/air-operations/global-navigation-satellite-system-outages-and-alterations",
+   "as_of": "2026-10-14"
+  },
+  {
+   "id": "fir-ltbb",
+   "kind": "gnss_affected_fir",
+   "name": "Istanbul FIR (LTBB): on EASA's list of FIRs with reported GNSS interference in the last 7 days",
+   "bbox": [
+    26.0,
+    40.0,
+    32.5,
+    42.5
+   ],
+   "approximate": true,
+   "source": "EASA list of impacted FIRs (last 7 days)",
+   "source_url": "https://www.easa.europa.eu/en/domains/air-operations/global-navigation-satellite-system-outages-and-alterations",
+   "as_of": "2026-10-14"
+  },
+  {
+   "id": "fir-lrbb",
+   "kind": "gnss_affected_fir",
+   "name": "Bucuresti FIR (LRBB): on EASA's list of FIRs with reported GNSS interference in the last 7 days",
+   "bbox": [
+    20.2,
+    43.6,
+    31.0,
+    48.3
+   ],
+   "approximate": true,
+   "source": "EASA list of impacted FIRs (last 7 days)",
+   "source_url": "https://www.easa.europa.eu/en/domains/air-operations/global-navigation-satellite-system-outages-and-alterations",
+   "as_of": "2026-10-14"
+  },
+  {
+   "id": "fir-lbsr",
+   "kind": "gnss_affected_fir",
+   "name": "Sofia FIR (LBSR): on EASA's list of FIRs with reported GNSS interference in the last 7 days",
+   "bbox": [
+    22.3,
+    41.2,
+    29.0,
+    44.2
+   ],
+   "approximate": true,
+   "source": "EASA list of impacted FIRs (last 7 days)",
+   "source_url": "https://www.easa.europa.eu/en/domains/air-operations/global-navigation-satellite-system-outages-and-alterations",
+   "as_of": "2026-10-14"
+  },
+  {
+   "id": "fir-luuu",
+   "kind": "gnss_affected_fir",
+   "name": "Chisinau FIR (LUUU): on EASA's list of FIRs with reported GNSS interference in the last 7 days",
+   "bbox": [
+    26.6,
+    45.4,
+    30.2,
+    48.5
+   ],
+   "approximate": true,
+   "source": "EASA list of impacted FIRs (last 7 days)",
+   "source_url": "https://www.easa.europa.eu/en/domains/air-operations/global-navigation-satellite-system-outages-and-alterations",
+   "as_of": "2026-10-14"
+  },
+  {
+   "id": "fir-ukfv",
+   "kind": "gnss_affected_fir",
+   "name": "Simferopol FIR (UKFV): on EASA's list of FIRs with reported GNSS interference in the last 7 days",
+   "bbox": [
+    31.0,
+    43.5,
+    37.5,
+    46.3
+   ],
+   "approximate": true,
+   "source": "EASA list of impacted FIRs (last 7 days)",
+   "source_url": "https://www.easa.europa.eu/en/domains/air-operations/global-navigation-satellite-system-outages-and-alterations",
+   "as_of": "2026-10-14"
+  },
+  {
+   "id": "fir-urrv",
+   "kind": "gnss_affected_fir",
+   "name": "Rostov-na-Donu FIR (URRV): on EASA's list of FIRs with reported GNSS interference in the last 7 days",
+   "bbox": [
+    36.5,
+    42.0,
+    48.0,
+    52.0
+   ],
+   "approximate": true,
+   "source": "EASA list of impacted FIRs (last 7 days)",
+   "source_url": "https://www.easa.europa.eu/en/domains/air-operations/global-navigation-satellite-system-outages-and-alterations",
+   "as_of": "2026-10-14"
+  },
+  {
+   "id": "fir-uggg",
+   "kind": "gnss_affected_fir",
+   "name": "Tbilisi FIR (UGGG): on EASA's list of FIRs with reported GNSS interference in the last 7 days",
+   "bbox": [
+    39.8,
+    41.0,
+    46.8,
+    43.6
+   ],
+   "approximate": true,
+   "source": "EASA list of impacted FIRs (last 7 days)",
+   "source_url": "https://www.easa.europa.eu/en/domains/air-operations/global-navigation-satellite-system-outages-and-alterations",
+   "as_of": "2026-10-14"
+  },
+  {
+   "id": "fir-uddd",
+   "kind": "gnss_affected_fir",
+   "name": "Yerevan FIR (UDDD): on EASA's list of FIRs with reported GNSS interference in the last 7 days",
+   "bbox": [
+    43.4,
+    38.8,
+    46.7,
+    41.4
+   ],
+   "approximate": true,
+   "source": "EASA list of impacted FIRs (last 7 days)",
+   "source_url": "https://www.easa.europa.eu/en/domains/air-operations/global-navigation-satellite-system-outages-and-alterations",
+   "as_of": "2026-10-14"
+  },
+  {
+   "id": "fir-lccc",
+   "kind": "gnss_affected_fir",
+   "name": "Nicosia FIR (LCCC): on EASA's list of FIRs with reported GNSS interference in the last 7 days",
+   "bbox": [
+    27.0,
+    32.0,
+    36.0,
+    36.5
+   ],
+   "approximate": true,
+   "source": "EASA list of impacted FIRs (last 7 days)",
+   "source_url": "https://www.easa.europa.eu/en/domains/air-operations/global-navigation-satellite-system-outages-and-alterations",
+   "as_of": "2026-10-14"
+  },
+  {
+   "id": "fir-olbb",
+   "kind": "gnss_affected_fir",
+   "name": "Beirut FIR (OLBB): on EASA's list of FIRs with reported GNSS interference in the last 7 days",
+   "bbox": [
+    34.0,
+    33.0,
+    36.7,
+    34.7
+   ],
+   "approximate": true,
+   "source": "EASA list of impacted FIRs (last 7 days)",
+   "source_url": "https://www.easa.europa.eu/en/domains/air-operations/global-navigation-satellite-system-outages-and-alterations",
+   "as_of": "2026-10-14"
+  },
+  {
+   "id": "fir-ostt",
+   "kind": "gnss_affected_fir",
+   "name": "Damascus FIR (OSTT): on EASA's list of FIRs with reported GNSS interference in the last 7 days",
+   "bbox": [
+    35.6,
+    32.3,
+    42.4,
+    37.4
+   ],
+   "approximate": true,
+   "source": "EASA list of impacted FIRs (last 7 days)",
+   "source_url": "https://www.easa.europa.eu/en/domains/air-operations/global-navigation-satellite-system-outages-and-alterations",
+   "as_of": "2026-10-14"
+  },
+  {
+   "id": "fir-ojac",
+   "kind": "gnss_affected_fir",
+   "name": "Amman FIR (OJAC): on EASA's list of FIRs with reported GNSS interference in the last 7 days",
+   "bbox": [
+    34.9,
+    29.1,
+    39.3,
+    33.4
+   ],
+   "approximate": true,
+   "source": "EASA list of impacted FIRs (last 7 days)",
+   "source_url": "https://www.easa.europa.eu/en/domains/air-operations/global-navigation-satellite-system-outages-and-alterations",
+   "as_of": "2026-10-14"
+  },
+  {
+   "id": "fir-orbb",
+   "kind": "gnss_affected_fir",
+   "name": "Baghdad FIR (ORBB): on EASA's list of FIRs with reported GNSS interference in the last 7 days",
+   "bbox": [
+    38.8,
+    29.0,
+    48.8,
+    37.4
+   ],
+   "approximate": true,
+   "source": "EASA list of impacted FIRs (last 7 days)",
+   "source_url": "https://www.easa.europa.eu/en/domains/air-operations/global-navigation-satellite-system-outages-and-alterations",
+   "as_of": "2026-10-14"
+  },
+  {
+   "id": "fir-oiix",
+   "kind": "gnss_affected_fir",
+   "name": "Tehran FIR (OIIX): on EASA's list of FIRs with reported GNSS interference in the last 7 days",
+   "bbox": [
+    44.0,
+    25.0,
+    63.4,
+    39.8
+   ],
+   "approximate": true,
+   "source": "EASA list of impacted FIRs (last 7 days)",
+   "source_url": "https://www.easa.europa.eu/en/domains/air-operations/global-navigation-satellite-system-outages-and-alterations",
+   "as_of": "2026-10-14"
+  },
+  {
+   "id": "fir-hecc",
+   "kind": "gnss_affected_fir",
+   "name": "Cairo FIR (HECC): on EASA's list of FIRs with reported GNSS interference in the last 7 days",
+   "bbox": [
+    24.7,
+    22.0,
+    37.0,
+    34.0
+   ],
+   "approximate": true,
+   "source": "EASA list of impacted FIRs (last 7 days)",
+   "source_url": "https://www.easa.europa.eu/en/domains/air-operations/global-navigation-satellite-system-outages-and-alterations",
+   "as_of": "2026-10-14"
+  }
+ ]
+}
