@@ -207,6 +207,69 @@ paths:
           content:
             application/json:
               schema: { $ref: "#/components/schemas/Error" }
+  /v1/flight:
+    get:
+      operationId: getFlight
+      summary: Live state of one flight by callsign or ICAO 24-bit address
+      description: Looks the aircraft up in live ADS-B (the source's callsign/hex endpoint, or the last collector sweep) and returns its position, speed, track, own position integrity (NACp, degraded) and the hexes it reported from in the last window_min minutes. An empty aircraft list means it is not visible now. Returns 404 when the feed has no flight lookup.
+      tags: [flights]
+      parameters:
+        - { name: callsign, in: query, description: "ADS-B callsign, e.g. QTR1, FIN1EA", schema: { type: string } }
+        - { name: hex, in: query, description: "ICAO 24-bit address, 6 hex digits", schema: { type: string } }
+        - { name: window_min, in: query, description: Minutes of recent track to include, schema: { type: integer, default: 15 } }
+      responses:
+        "200":
+          description: Matching aircraft (usually one)
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  query: { type: string }
+                  source: { type: string, description: "adsb:<host>, last-sweep or synthetic" }
+                  fetched_at: { type: string, format: date-time }
+                  nacp_bad_below: { type: number }
+                  note: { type: string }
+                  aircraft:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        hex: { type: string }
+                        callsign: { type: string }
+                        registration: { type: string }
+                        type: { type: string }
+                        lat: { type: number, nullable: true }
+                        lon: { type: number, nullable: true }
+                        position_age_s: { type: number }
+                        position_lost: { type: boolean, description: No current position, only a last known one (typical under heavy jamming) }
+                        alt_baro: { description: "Feet, or the string ground" }
+                        gs: { type: number, description: Ground speed in knots }
+                        track: { type: number, description: Degrees true }
+                        nac_p: { type: number }
+                        nic: { type: number }
+                        degraded: { type: boolean, description: "NACp below nacp_bad_below, or position lost" }
+                        on_ground: { type: boolean }
+                        recent_track:
+                          type: array
+                          items:
+                            type: object
+                            properties:
+                              ts: { type: string, format: date-time }
+                              h3: { type: string }
+                              lat: { type: number }
+                              lon: { type: number }
+                              bad: { type: boolean }
+        "400":
+          description: Missing or malformed callsign/hex
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+        "404":
+          description: The feed has no flight lookup
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
   /v1/interference/{h3}/history:
     get:
       operationId: getHexHistory

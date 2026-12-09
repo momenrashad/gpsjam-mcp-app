@@ -6,7 +6,7 @@ ok = lambda m: print("PASS", m)
 
 rpc("initialize", {"protocolVersion": "2025-11-25", "capabilities": {}, "clientInfo": {"name": "smoke", "version": "1"}})
 tools = {t["name"]: t for t in rpc("tools/list")["tools"]}
-expected = {"jam_status", "jam_current", "jam_hotspots", "jam_trend", "jam_history", "route_exposure", "watch_add", "watch_list", "watch_remove", "jam_events_since", "jam_sync", "hex_history"}
+expected = {"airport_status", "flight_check", "jam_status", "jam_current", "jam_hotspots", "jam_trend", "jam_history", "route_exposure", "watch_add", "watch_list", "watch_remove", "jam_events_since", "jam_sync", "hex_history"}
 assert expected <= set(tools), expected - set(tools)
 assert tools["hex_history"]["_meta"]["ui"]["visibility"] == ["app"], tools["hex_history"]["_meta"]
 assert tools["jam_current"]["_meta"]["ui"]["resourceUri"].startswith("ui://"), tools["jam_current"]["_meta"]
@@ -33,6 +33,42 @@ r = tool("jam_trend", {"region": "baltic"})
 ok("jam_trend: " + r["content"][0]["text"].splitlines()[0][:160])
 r = tool("route_exposure", {"airports": "EFHK,EVRA,EPWA"})
 ok("route_exposure: " + r["content"][0]["text"].splitlines()[0])
+r = tool("route_exposure", {"airports": "HEL,RIX"})
+assert r["structuredContent"]["route"]["names"] == ["HEL", "RIX"]
+ok("route_exposure with IATA codes: " + r["content"][0]["text"].splitlines()[0])
+
+# airport_status
+assert tools["airport_status"]["_meta"]["ui"]["resourceUri"].startswith("ui://"), tools["airport_status"]["_meta"]
+r = tool("airport_status", {"airport": "KGD"})
+sc = r["structuredContent"]; a = sc["airport"]
+assert sc["mode"] == "airport" and a["info"]["icao"] == "UMKK" and a["status"] == "affected" and a["basis"] == "live" and sc["live"] is True, a
+assert a["approach_level"] == "high" and a["day"]["summary"]["status"] == "affected" and len(a["daily"]) == 7 and sc["hexes"], a
+ok("airport_status KGD (Kaliningrad, live): " + r["content"][0]["text"].splitlines()[0])
+r = tool("airport_status", {"airport": "OMDB", "window_min": 0})
+a = r["structuredContent"]["airport"]; assert a["info"]["iata"] == "DXB" and a["basis"] == "day" and a["status"] == "clear", a
+ok("airport_status OMDB (whole day): " + r["content"][0]["text"].splitlines()[0])
+r = rpc("tools/call", {"name": "airport_status", "arguments": {"airport": "ZZZZ"}})
+assert r.get("isError") and "unknown airport" in r["content"][0]["text"], r
+ok("airport_status unknown code: " + r["content"][0]["text"][:80])
+r = tool("map_refresh", {"mode": "airport", "airport": "KGD", "window_min": 0})
+assert r["structuredContent"]["mode"] == "airport" and r["structuredContent"]["live"] is False
+ok("map_refresh airport -> today")
+
+# flight_check (synthetic flights SYN101..103)
+want = {"SYN101": "approaching", "SYN102": "in_interference", "SYN103": "clear", "NOSUCH1": "not_found"}
+for cs, v in want.items():
+    r = tool("flight_check", {"callsign": cs})
+    f = r["structuredContent"]["flight"]
+    assert r["structuredContent"]["mode"] == "flight" and f["verdict"] == v, (cs, f["verdict"], f["reason"])
+    if v == "approaching":
+        assert f["first_interference_ahead"]["minutes_ahead"] <= 30 and len(f["path_ahead"]) > 5, f
+    ok(f"flight_check {cs}: " + r["content"][0]["text"].splitlines()[0])
+r = rpc("tools/call", {"name": "flight_check", "arguments": {}})
+assert r.get("isError"), r
+r = tool("map_refresh", {"mode": "flight", "callsign": "SYN101"})
+assert r["structuredContent"]["flight"]["verdict"] == "approaching"
+ok("map_refresh flight")
+
 r = tool("jam_history", {"region": "east-med", "from": "2026-12-01"})
 ok("jam_history: " + r["content"][0]["text"][:120])
 r = tool("watch_add", {"name": "Cyprus FIR", "bbox": "31,33,36,36.5", "threshold": 10})
@@ -57,11 +93,18 @@ body = json.loads(r["contents"][0]["text"]); ok(f"area resource: state={body['wa
 # Skills extension
 sk = rpc("skills/list")["skills"]
 ok("skills/list: " + ", ".join(s["frontmatter"]["name"] for s in sk))
+assert "preflight-briefing" in [s["frontmatter"]["name"] for s in sk]
+r = rpc("resources/read", {"uri": "skill://preflight-briefing/SKILL.md"})
+t = r["contents"][0]["text"]; assert "airport_status" in t and "route_exposure" in t and "NOT AN OFFICIAL NOTAM" in t
+ok("read skill://preflight-briefing/SKILL.md")
 r = rpc("resources/read", {"uri": "skill://route-risk-check/SKILL.md"})
 assert "route_exposure" in r["contents"][0]["text"]; ok("read skill://route-risk-check/SKILL.md")
 
 # Prompts
 pr = [p["name"] for p in rpc("prompts/list")["prompts"]]
+assert "preflight-briefing" in pr, pr
+g = rpc("prompts/get", {"name": "preflight-briefing", "arguments": {"route": "EFHK,EVRA", "alternates": "EYVI"}})
+assert "airport_status" in g["messages"][0]["content"]["text"]
 ok("prompts: " + ", ".join(pr))
 
 # Events extension

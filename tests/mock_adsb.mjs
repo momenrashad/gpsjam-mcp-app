@@ -13,11 +13,19 @@ for (let i = 0; i < 4000; i++) {
   const lat = 50 + rnd() * 20, lon = 5 + rnd() * 30;
   const inZone = km(lat, lon, ZONE.lat, ZONE.lon) < ZONE.km;
   const hex = (0x400000 + i).toString(16);
-  if (inZone && i % 50 === 0) fleet.push({ hex, type: "adsb_icao", lastPosition: { lat, lon, seen_pos: 20 } });
-  else fleet.push({ hex, type: i % 17 === 0 ? "mlat" : "adsb_icao", lat, lon, seen_pos: 1, nac_p: inZone && rnd() < 0.7 ? Math.floor(rnd() * 5) : 9 + (i % 2) });
+  const flight = `MCK${i}`.padEnd(8);
+  if (inZone && i % 50 === 0) fleet.push({ hex, flight, type: "adsb_icao", lastPosition: { lat, lon, seen_pos: 20 } });
+  else fleet.push({ hex, flight, gs: 440, track: (i * 37) % 360, alt_baro: 35000, type: i % 17 === 0 ? "mlat" : "adsb_icao", lat, lon, seen_pos: 1, nac_p: inZone && rnd() < 0.7 ? Math.floor(rnd() * 5) : 9 + (i % 2) });
 }
 let calls = 0;
 http.createServer((req, res) => {
+  const f = req.url.match(/^\/(callsign|hex)\/([A-Za-z0-9]+)/);
+  if (f) {
+    calls++;
+    const ac = fleet.filter((a) => (f[1] === "callsign" ? a.flight.trim() === f[2].toUpperCase() : a.hex === f[2].toLowerCase()));
+    res.writeHead(200, { "content-type": "application/json" });
+    return res.end(JSON.stringify({ ac, now: Date.now(), total: ac.length }));
+  }
   const m = req.url.match(/^\/point\/([-\d.]+)\/([-\d.]+)\/([\d.]+)/);
   if (!m) { res.writeHead(404); return res.end(); }
   calls++;

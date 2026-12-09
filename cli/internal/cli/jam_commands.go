@@ -32,6 +32,8 @@ func init() {
 		addNovelCommandIfAbsent(root, newJamWatchCmd(flags))
 		addNovelCommandIfAbsent(root, newJamCheckCmd(flags))
 		addNovelCommandIfAbsent(root, newJamEventsSinceCmd(flags))
+		addNovelCommandIfAbsent(root, newJamAirportStatusCmd(flags))
+		addNovelCommandIfAbsent(root, newJamFlightCheckCmd(flags))
 	})
 }
 
@@ -609,11 +611,11 @@ func jamParseRoute(points, airports string) ([][2]float64, []string, error) {
 	if airports != "" {
 		for _, code := range strings.FieldsFunc(airports, func(r rune) bool { return r == ',' || r == ' ' || r == '-' || r == '>' }) {
 			code = strings.ToUpper(strings.TrimSpace(code))
-			p, ok := jamAirports[code]
+			a, ok := jamLookupAirport(code)
 			if !ok {
 				return nil, nil, usageErr(fmt.Errorf("unknown airport %s; use --points lat,lon;lat,lon instead", code))
 			}
-			pts = append(pts, p)
+			pts = append(pts, [2]float64{a.Lat, a.Lon})
 			names = append(names, code)
 		}
 	}
