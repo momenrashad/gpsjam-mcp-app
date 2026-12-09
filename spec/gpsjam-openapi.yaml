@@ -168,6 +168,45 @@ paths:
           content:
             application/json:
               schema: { $ref: "#/components/schemas/Error" }
+  /v1/live:
+    get:
+      operationId: listLiveInterference
+      summary: Interference hexes for the last N minutes
+      description: H3 hexes aggregated over a rolling window of recent collector sweeps (default 15 minutes) instead of a whole UTC day. Same filters as /v1/interference. Returns 404 when the feed has no live window (daily-only sources such as CSV files).
+      tags: [interference]
+      parameters:
+        - { name: window_min, in: query, description: "Window length in minutes (1 to the feed's live.max_window_min)", schema: { type: integer, default: 15 } }
+        - { name: region, in: query, description: "Region id from /v1/regions, e.g. baltic", schema: { type: string } }
+        - { name: bbox, in: query, description: "minLon,minLat,maxLon,maxLat", schema: { type: string } }
+        - { name: min_level, in: query, description: Only hexes at or above this level, schema: { $ref: "#/components/schemas/Level" } }
+        - { name: min_aircraft, in: query, description: Drop hexes with fewer aircraft than this, schema: { type: integer } }
+        - { name: limit, in: query, description: Page size (max 20000), schema: { type: integer, default: 5000 } }
+        - { name: offset, in: query, description: Page offset, schema: { type: integer, default: 0 } }
+      responses:
+        "200":
+          description: Hexes in the window
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  window_min: { type: integer }
+                  from: { type: string, format: date-time }
+                  to: { type: string, format: date-time }
+                  sweeps: { type: integer, description: Collector sweeps inside the window }
+                  resolution: { type: integer }
+                  total: { type: integer }
+                  offset: { type: integer }
+                  limit: { type: integer }
+                  has_more: { type: boolean }
+                  hexes:
+                    type: array
+                    items: { $ref: "#/components/schemas/Hex" }
+        "404":
+          description: The feed has no live window
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
   /v1/interference/{h3}/history:
     get:
       operationId: getHexHistory

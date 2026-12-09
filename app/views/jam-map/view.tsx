@@ -27,7 +27,17 @@ interface MapData {
   route?: { names: string[]; length_km: number; affected_route_pct: number; risk: string; samples: Sample[]; segments: any[]; daily: { date: string; affected_route_pct: number }[] };
   synthetic: boolean;
   basemap_style?: string;
+  live?: boolean;
+  window_min?: number;
+  window_from?: string;
+  window_to?: string;
+  sweeps?: number;
+  note?: string;
+  refresh_sec?: number;
+  request?: Record<string, unknown>;
 }
+
+const hhmm = (iso?: string) => (iso ? iso.slice(11, 16) : "");
 
 // Status palette (good / warning / critical), always paired with a text label.
 const LEVEL_RGB: Record<string, [number, number, number]> = {
@@ -154,6 +164,33 @@ export default function JamMap() {
   const theme = useViewTheme();
   const dark = theme === "dark";
   const data = ctx.status === "ready" ? (ctx.toolOutput as unknown as MapData) : undefined;
+  // Live maps reload themselves; "fresh" holds the latest reload, the map keeps its viewport.
+  const [fresh, setFresh] = useState<MapData | undefined>();
+  const [refreshError, setRefreshError] = useState<string | undefined>();
+  const refresh = useCallTool("map_refresh" as any) as any;
+  const shown = fresh ?? data;
+  const canToggle = !!shown && shown.mode !== "route" && !!shown.request;
+  const reload = useMemo(
+    () => (over: Record<string, unknown> = {}) => {
+      const d = fresh ?? data;
+      if (!d?.request || d.mode === "route") return;
+      const req = Object.fromEntries(Object.entries({ ...d.request, ...over }).filter(([, v]) => v !== undefined && v !== null));
+      refresh
+        .callTool({ mode: d.mode, ...req })
+        .then((r: any) => {
+          setFresh(r.structuredContent as MapData);
+          setRefreshError(undefined);
+        })
+        .catch((e: Error) => setRefreshError(e.message));
+    },
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [data, fresh]
+  );
+  useEffect(() => {
+    if (!shown?.live || !shown.request) return;
+    const t = setInterval(() => reload(), Math.max(15, shown.refresh_sec ?? 60) * 1000);
+    return () => clearInterval(t);
+  }, [shown, reload]);
   const [selected, setSelected] = useState<Hex | undefined>();
   const history = useCallTool("hex_history" as any) as any;
   const pick = useMemo(
@@ -164,7 +201,7 @@ export default function JamMap() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
     []
   );
-  const layers = useLayers(data, selected?.h3, pick, dark);
+  const layers = useLayers(shown, selected?.h3, pick, dark);
   const container = useRef<HTMLDivElement>(null);
   const overlay = useRef<{ setProps: (p: any) => void } | null>(null);
   const [engine, setEngine] = useState<"maplibre" | "deck" | undefined>();
@@ -238,7 +275,8 @@ export default function JamMap() {
 
   if (ctx.status === "pending") return <ThemeProvider><div className="jm-shell jm-loading">Loading interference map…</div></ThemeProvider>;
   if (ctx.status === "error") return <ThemeProvider><div className="jm-shell jm-error">Could not load the map: {ctx.error.message}</div></ThemeProvider>;
-  const d = data!;
+  const d = shown!;
+  const liveWindow = (d.live ? d.window_min : undefined) ?? (d.request?.window_min as number | undefined) ?? 15;
   const hist = history.data?.structuredContent?.days as { date: string; bad_pct: number; level: string; aircraft: number }[] | undefined;
 
   return (
@@ -247,9 +285,33 @@ export default function JamMap() {
         <header className="jm-head">
           <div>
             <h2>{d.title}</h2>
-            <p className="jm-sub">UTC day {d.date}{engine === "deck" ? " · simplified basemap" : ""}</p>
+            <p className="jm-sub">
+              {d.live ? (
+                <>
+                  <span className="jm-live" aria-hidden="true" /> Live: last {d.window_min} min, to {hhmm(d.window_to)} UTC ({d.sweeps} sweep{d.sweeps === 1 ? "" : "s"})
+                  {refresh.isPending ? " · updating…" : ""}
+                </>
+              ) : (
+                <>UTC day {d.date}{d.request && !d.request.date ? " so far" : ""}</>
+              )}
+              {engine === "deck" ? " · simplified basemap" : ""}
+            </p>
+            {d.note && <p className="jm-sub jm-note">{d.note}</p>}
+            {refreshError && <p className="jm-sub jm-note">Refresh failed: {refreshError}</p>}
           </div>
-          {d.synthetic && <span className="jm-badge" title="Development feed: synthetic data, not real-world">Synthetic data</span>}
+          <div className="jm-actions">
+            {canToggle && !d.request?.date && (
+              <div className="jm-toggle" role="group" aria-label="Time range">
+                <button type="button" aria-pressed={!!d.live} disabled={refresh.isPending} onClick={() => reload({ window_min: liveWindow || 15 })}>
+                  Last {liveWindow || 15} min
+                </button>
+                <button type="button" aria-pressed={!d.live} disabled={refresh.isPending} onClick={() => reload({ window_min: 0 })}>
+                  Today
+                </button>
+              </div>
+            )}
+            {d.synthetic && <span className="jm-badge" title="Development feed: synthetic data, not real-world">Synthetic data</span>}
+          </div>
         </header>
         <div className="jm-body">
           <div className="jm-map" ref={container} role="img" aria-label={`Map of GPS interference hexes for ${d.area}`} />
@@ -300,7 +362,7 @@ export default function JamMap() {
                   {hist && <Spark days={hist} />}
                 </>
               ) : (
-                <p className="jm-sub">Click a hex for its 30-day history.</p>
+                <p className="jm-sub">Click a hex for its 30-day history.{d.live ? " Live counts are small: one bad aircraft can make a hex high." : ""}</p>
               )}
             </section>
             <p className="jm-foot">Interference indicator from ADS-B position integrity, not proof of jamming.</p>

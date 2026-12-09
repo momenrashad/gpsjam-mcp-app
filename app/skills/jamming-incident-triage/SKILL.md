@@ -11,6 +11,7 @@ description: Triage a GPS jamming alert (jamming.threshold_crossed or jamming.ne
 2. **Confirm on the map.** Call `jam_current` for the event's area and day:
    - threshold events: `watch: <data.watch_id>`, `date: <data.date>`
    - new hotspot: `bbox` from `data.bbox` padded by 1 degree, `date: <data.date>`
+   - if the event has `live: true`, it was judged on the last `data.window_min` minutes: also call `jam_current` with the same area and no `date` to see whether it is still active now. Live hexes hold few aircraft, so weigh the whole-day map more for the verdict.
    Count hexes at high and medium and check their aircraft counts.
 3. **Compare with baseline.** Call `jam_trend` for the same area (`days: 30`). Record the change vs the 7-day and 30-day baselines.
 4. **Check persistence.** For the worst hex (`data.worst_hex.h3`, or the first hex from step 2), call `jam_history` with `h3` for the last 14 days.

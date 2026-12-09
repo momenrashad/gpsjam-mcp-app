@@ -19,16 +19,26 @@ export interface JamEvent {
 const bbox = z.array(z.number()).length(4).describe("[minLon, minLat, maxLon, maxLat]");
 const worstHex = z.object({ h3: z.string(), bad_pct: z.number(), lat: z.number(), lon: z.number(), aircraft: z.number() });
 
+// Present when the event was judged on the live window instead of a whole day.
+const liveFields = {
+  live: z.boolean().optional().describe("True when judged on the live window of recent sweeps"),
+  window_min: z.number().optional().describe("Live window length in minutes"),
+  window_from: z.string().optional(),
+  window_to: z.string().optional(),
+  sweeps: z.number().optional().describe("Collector sweeps inside the window"),
+};
+
 const watchPayload = z.object({
   watch_id: z.string(),
   watch_name: z.string(),
-  date: z.string().describe("UTC day evaluated"),
+  date: z.string().describe("UTC day evaluated (the day the live window ends in, for live events)"),
   threshold_pct: z.number(),
   hexes_over: z.number().describe("Hexes above the threshold"),
   hexes_total: z.number(),
   area_bad_pct: z.number().describe("Share of bad aircraft across the area"),
   bbox,
   worst_hex: worstHex,
+  ...liveFields,
 });
 
 const watchFilter = z.object({
@@ -67,6 +77,7 @@ export function registerEvents(server: MCPServer<any>) {
         max_bad_pct: z.number(),
         mean_bad_pct: z.number(),
         bbox,
+        ...liveFields,
       }),
     }),
     "data.feed_stale": server.event({
@@ -92,15 +103,28 @@ export interface CycleResult {
   error?: string;
 }
 
+export interface SchedulerOptions {
+  intervalMin: number;
+  days: number;
+  /** Judge alerts on the live window of this many minutes (0 = whole stored day). */
+  liveWindowMin: number;
+  /** How often to re-check alerts against the live window, in seconds (0 = only with each sync). */
+  liveCheckSec: number;
+  liveMinAircraft: number;
+}
+
 export class Scheduler {
   private timer?: NodeJS.Timeout;
+  private liveTimer?: NodeJS.Timeout;
   private running?: Promise<CycleResult>;
+  private checkChain: Promise<unknown> = Promise.resolve();
   last?: CycleResult;
+  lastLiveCheck?: { ran_at: string; window_min: number; live_hexes?: number; new_events: number; note?: string; error?: string };
 
   constructor(
     private server: MCPServer<any>,
     private handles: EventHandles,
-    private opts: { intervalMin: number; days: number }
+    private opts: SchedulerOptions
   ) {}
 
   start() {
@@ -109,10 +133,49 @@ export class Scheduler {
       this.timer = setInterval(() => void this.runOnce(), this.opts.intervalMin * 60_000);
       this.timer.unref();
     }
+    if (this.opts.liveWindowMin > 0 && this.opts.liveCheckSec > 0) {
+      this.liveTimer = setInterval(() => void this.liveCheck(), this.opts.liveCheckSec * 1000);
+      this.liveTimer.unref();
+    }
   }
 
   stop() {
     if (this.timer) clearInterval(this.timer);
+    if (this.liveTimer) clearInterval(this.liveTimer);
+  }
+
+  /** Run `check` (live window when configured). Calls are serialised so two checks never race on watch state. */
+  check(): Promise<{ date: string; new_events: JamEvent[]; live_hexes?: number; note?: string }> {
+    const run = this.checkChain.then(() =>
+      cli<{ date: string; new_events: JamEvent[]; live_hexes?: number; note?: string }>([
+        "check",
+        ...flags({
+          hotspot_min_aircraft: process.env.GPSJAM_HOTSPOT_MIN_AIRCRAFT,
+          stale_after_hours: process.env.GPSJAM_STALE_AFTER_HOURS,
+          window_min: this.opts.liveWindowMin || undefined,
+          live_min_aircraft: this.opts.liveWindowMin ? this.opts.liveMinAircraft : undefined,
+        }),
+      ])
+    );
+    this.checkChain = run.catch(() => {});
+    return run;
+  }
+
+  /** Re-check watches and hotspots on the live window and deliver new events (between full syncs). */
+  async liveCheck() {
+    // Wait for a completed sync: until the daily history is in, every live
+    // hotspot would look new and the feed would look stale.
+    if (this.running || !this.last || this.last.error) return;
+    const ran_at = new Date().toISOString();
+    try {
+      const c = await this.check();
+      await this.deliver(c.new_events);
+      this.lastLiveCheck = { ran_at, window_min: this.opts.liveWindowMin, live_hexes: c.live_hexes, new_events: c.new_events.length, note: c.note };
+      if (c.new_events.length) console.log(`[gpsjam] live check: ${c.new_events.length} new event(s)`);
+    } catch (e) {
+      this.lastLiveCheck = { ran_at, window_min: this.opts.liveWindowMin, new_events: 0, error: String((e as Error).message ?? e) };
+      console.warn(`[gpsjam] live check failed: ${this.lastLiveCheck.error}`);
+    }
   }
 
   /** Sync, detect, deliver. Concurrent callers share one run. */
@@ -130,13 +193,7 @@ export class Scheduler {
         ["history-sync", "--no-cache", ...flags({ days: this.opts.days })],
         10 * 60_000
       );
-      const check = await cli<{ date: string; new_events: JamEvent[] }>([
-        "check",
-        ...flags({
-          hotspot_min_aircraft: process.env.GPSJAM_HOTSPOT_MIN_AIRCRAFT,
-          stale_after_hours: process.env.GPSJAM_STALE_AFTER_HOURS,
-        }),
-      ]);
+      const check = await this.check();
       await this.deliver(check.new_events);
       this.last = { ran_at, latest_date: sync.latest_date, synced_days: sync.synced_days, new_events: check.new_events };
       console.log(`[gpsjam] cycle ok: latest ${sync.latest_date}, synced ${sync.synced_days.length} day(s), ${check.new_events.length} new event(s)`);

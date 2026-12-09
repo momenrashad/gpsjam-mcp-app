@@ -57,3 +57,22 @@ func TestJamCircleBBox(t *testing.T) {
 		t.Fatalf("bbox %v", b)
 	}
 }
+
+func TestJamFilterBBoxAndLiveDate(t *testing.T) {
+	hexes := []jamHex{
+		{H3: "in", Lat: 55, Lon: 20, Aircraft: 4},
+		{H3: "thin", Lat: 55, Lon: 21, Aircraft: 2},
+		{H3: "out", Lat: 40, Lon: 20, Aircraft: 9},
+	}
+	got := jamFilterBBox(hexes, [4]float64{19, 54, 22, 56}, 3)
+	if len(got) != 1 || got[0].H3 != "in" {
+		t.Fatalf("want only 'in', got %v", got)
+	}
+	if !jamIsGlobal([4]float64{-180, -90, 180, 90}) || jamIsGlobal([4]float64{19, 54, 22, 56}) {
+		t.Fatal("jamIsGlobal")
+	}
+	w := jamLiveWindow{To: "2026-12-09T23:59:30Z"}
+	if w.Date() != "2026-12-09" {
+		t.Fatalf("live date %s", w.Date())
+	}
+}

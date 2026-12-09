@@ -63,6 +63,9 @@ Settings for the live feed (`feed/adsb.mjs`), all optional:
 | `COUNT_LOST_POSITION` | `1` | Count aircraft that lost position (typical under jamming) at their last position |
 | `INCLUDE_TODAY` | `1` | Serve today's partial day, for near-real-time alerts |
 | `RETENTION_DAYS` | `60` | Days kept in `data/adsb.sqlite` |
+| `LIVE_RETENTION_MIN` | `360` | Minutes of individual sweeps kept for the live window (`/v1/live`), and the longest window a client can ask for |
+
+The live window needs at least one sweep inside it. With the default 5-minute sweeps, a 15-minute window covers about 3 sweeps. A shorter `ADSB_SWEEP_EVERY_S` gives a fresher picture, but keep the request rate within the source's limits.
 
 App settings are listed in the [README](../README.md#configuration-app).
 
@@ -130,7 +133,7 @@ Notes:
 
 ## 6. Alerts
 
-The scheduler syncs and checks every `GPSJAM_SYNC_INTERVAL_MIN` minutes. New events go to:
+The scheduler syncs the daily history every `GPSJAM_SYNC_INTERVAL_MIN` minutes. Between syncs it re-checks watched areas and new hotspots against the live window (the last `GPSJAM_LIVE_WINDOW_MIN` minutes, 15 by default) every `GPSJAM_LIVE_CHECK_SEC` seconds, so an alert fires, and clears, within a few minutes of the interference starting or stopping. A watch whose area has no aircraft in the window keeps its state, so a quiet night or a collector outage does not clear it. Set `GPSJAM_ALERTS_FROM=daily` to go back to judging the whole UTC day. New events go to:
 - **Slack**: set `GPSJAM_SLACK_WEBHOOK_URL` to an incoming-webhook URL.
 - **Any HTTP endpoint**: set `GPSJAM_WEBHOOK_URLS`. Add `GPSJAM_WEBHOOK_SECRET` to sign the requests (`X-Gpsjam-Signature: sha256=HMAC(secret, timestamp + "." + body)`).
 - **MCP Events subscribers**: clients that support the Events extension subscribe with `events/subscribe` (webhook) or `events/poll`.
