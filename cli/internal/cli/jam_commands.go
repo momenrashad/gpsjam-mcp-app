@@ -8,6 +8,7 @@ package cli
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"sort"
@@ -169,12 +170,12 @@ func jamFetchDay(ctx context.Context, c *client.Client, db *store.Store, date st
 
 func newJamCurrentCmd(flags *rootFlags) *cobra.Command {
 	var dbPath, region, bbox, watch, minLevel, date string
-	var minAircraft, limit int
+	var minAircraft, limit, windowMin int
 	cmd := &cobra.Command{
 		Use:         "jam-current",
-		Short:       "Hexes at or above a level for the latest stored day, for a region, bbox or watched area",
-		Long:        "Reads the local store (run history-sync first). Returns hexes sorted worst first plus level counts. Use this for maps and 'where is jamming now' questions.",
-		Example:     "  gpsjam-pp-cli jam-current --region baltic --min-level medium",
+		Short:       "Hexes at or above a level for the latest stored day or the last N minutes, for a region, bbox or watched area",
+		Long:        "Reads the local store (run history-sync first), or with --window-min the feed's live window of recent sweeps. Returns hexes sorted worst first plus level counts. Use this for maps and 'where is jamming now' questions.",
+		Example:     "  gpsjam-pp-cli jam-current --region baltic --min-level medium\n  gpsjam-pp-cli jam-current --region baltic --window-min 15",
 		Args:        cobra.NoArgs,
 		Annotations: jamReadOnly(),
 		RunE: func(cmd *cobra.Command, args []string) error {
@@ -188,14 +189,25 @@ func newJamCurrentCmd(flags *rootFlags) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			if date == "" {
-				if date, err = jamLatestDate(db); err != nil {
+			var hexes []jamHex
+			var live *jamLiveWindow
+			if windowMin > 0 && date == "" {
+				if !cmd.Flags().Changed("min-aircraft") {
+					minAircraft = jamLiveDefaultMinAircraft
+				}
+				if live, err = jamFetchLive(ctx, flags, b, windowMin, minAircraft); err != nil {
 					return err
 				}
-			}
-			hexes, err := jamHexesIn(db, b, date, date, minAircraft)
-			if err != nil {
-				return err
+				date, hexes = live.Date(), live.Hexes
+			} else {
+				if date == "" {
+					if date, err = jamLatestDate(db); err != nil {
+						return err
+					}
+				}
+				if hexes, err = jamHexesIn(db, b, date, date, minAircraft); err != nil {
+					return err
+				}
 			}
 			if _, ok := jamLevelRank[minLevel]; !ok {
 				return usageErr(fmt.Errorf("--min-level must be low, medium or high"))
@@ -213,7 +225,13 @@ func newJamCurrentCmd(flags *rootFlags) *cobra.Command {
 			if limit > 0 && len(out) > limit {
 				out = out[:limit]
 			}
-			return jamPrint(cmd, map[string]any{"area": label, "bbox": b, "date": date, "counts": counts, "total": total, "returned": len(out), "hexes": out})
+			res := map[string]any{"area": label, "bbox": b, "date": date, "counts": counts, "total": total, "returned": len(out), "hexes": out, "min_aircraft": minAircraft}
+			if live != nil {
+				for k, v := range jamLiveFields(live) {
+					res[k] = v
+				}
+			}
+			return jamPrint(cmd, res)
 		},
 	}
 	cmd.Flags().StringVar(&dbPath, "db", "", "SQLite database file path")
@@ -222,8 +240,9 @@ func newJamCurrentCmd(flags *rootFlags) *cobra.Command {
 	cmd.Flags().StringVar(&watch, "watch", "", "Watched area id")
 	cmd.Flags().StringVar(&minLevel, "min-level", "medium", "low, medium or high")
 	cmd.Flags().StringVar(&date, "date", "", "Day YYYY-MM-DD (default latest stored)")
-	cmd.Flags().IntVar(&minAircraft, "min-aircraft", 5, "Ignore hexes with fewer aircraft (reduces false positives)")
+	cmd.Flags().IntVar(&minAircraft, "min-aircraft", 5, "Ignore hexes with fewer aircraft (reduces false positives); live default 3")
 	cmd.Flags().IntVar(&limit, "limit", 2000, "Max hexes returned (0 = all)")
+	cmd.Flags().IntVar(&windowMin, "window-min", 0, "Use the feed's live window of the last N minutes instead of a stored day (0 = daily; ignored with --date)")
 	return cmd
 }
 
@@ -252,6 +271,13 @@ func jamComputeHotspots(db *store.Store, b [4]float64, date string, minAircraft,
 	if err != nil {
 		return nil, err
 	}
+	return jamHotspotsFrom(db, hexes, b, date, minAircraft, lookback, newWithinDays)
+}
+
+// jamHotspotsFrom clusters the given hexes (a stored day or a live window
+// ending on date) and judges each cluster new or persistent against the
+// stored daily history before date.
+func jamHotspotsFrom(db *store.Store, hexes []jamHex, b [4]float64, date string, minAircraft, lookback, newWithinDays int) ([]jamHotspot, error) {
 	var hot []jamHex
 	for _, h := range hexes {
 		if h.Level != "low" {
@@ -327,12 +353,12 @@ func jamComputeHotspots(db *store.Store, b [4]float64, date string, minAircraft,
 
 func newJamHotspotsCmd(flags *rootFlags) *cobra.Command {
 	var dbPath, region, bbox, date string
-	var top, minAircraft, lookback, newWithin int
+	var top, minAircraft, lookback, newWithin, windowMin int
 	var minHexes int
 	cmd := &cobra.Command{
 		Use:         "hotspots",
 		Short:       "Top N interference hotspots (clusters of medium/high hexes), marked new or persistent",
-		Long:        "Clusters adjacent medium/high hexes on a day into hotspots, ranks them, and marks each 'new' when none of its hexes were active before the last --new-within days of the --lookback window.",
+		Long:        "Clusters adjacent medium/high hexes on a day (or, with --window-min, in the last N minutes) into hotspots, ranks them, and marks each 'new' when none of its hexes were active before the last --new-within days of the --lookback window.",
 		Example:     "  gpsjam-pp-cli hotspots --top 10\n  gpsjam-pp-cli hotspots --region baltic",
 		Args:        cobra.NoArgs,
 		Annotations: jamReadOnly(),
@@ -347,14 +373,28 @@ func newJamHotspotsCmd(flags *rootFlags) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			if date == "" {
-				if date, err = jamLatestDate(db); err != nil {
+			var hs []jamHotspot
+			var live *jamLiveWindow
+			if windowMin > 0 && date == "" {
+				if !cmd.Flags().Changed("min-aircraft") {
+					minAircraft = jamLiveDefaultMinAircraft
+				}
+				if live, err = jamFetchLive(ctx, flags, b, windowMin, minAircraft); err != nil {
 					return err
 				}
-			}
-			hs, err := jamComputeHotspots(db, b, date, minAircraft, lookback, newWithin)
-			if err != nil {
-				return err
+				date = live.Date()
+				if hs, err = jamHotspotsFrom(db, live.Hexes, b, date, minAircraft, lookback, newWithin); err != nil {
+					return err
+				}
+			} else {
+				if date == "" {
+					if date, err = jamLatestDate(db); err != nil {
+						return err
+					}
+				}
+				if hs, err = jamComputeHotspots(db, b, date, minAircraft, lookback, newWithin); err != nil {
+					return err
+				}
 			}
 			filtered := hs[:0]
 			for _, h := range hs {
@@ -366,7 +406,13 @@ func newJamHotspotsCmd(flags *rootFlags) *cobra.Command {
 				filtered = filtered[:top]
 			}
 			jamLabelRegions(ctx, flags, filtered)
-			return jamPrint(cmd, map[string]any{"area": label, "date": date, "count": len(filtered), "hotspots": filtered})
+			res := map[string]any{"area": label, "date": date, "count": len(filtered), "hotspots": filtered, "min_aircraft": minAircraft}
+			if live != nil {
+				for k, v := range jamLiveFields(live) {
+					res[k] = v
+				}
+			}
+			return jamPrint(cmd, res)
 		},
 	}
 	cmd.Flags().StringVar(&dbPath, "db", "", "SQLite database file path")
@@ -378,6 +424,7 @@ func newJamHotspotsCmd(flags *rootFlags) *cobra.Command {
 	cmd.Flags().IntVar(&minHexes, "min-hexes", 2, "Ignore clusters smaller than this (single noisy cells)")
 	cmd.Flags().IntVar(&lookback, "lookback", 14, "Days of history used to judge new vs persistent")
 	cmd.Flags().IntVar(&newWithin, "new-within", 3, "A hotspot first active within this many days counts as new")
+	cmd.Flags().IntVar(&windowMin, "window-min", 0, "Cluster the feed's live window of the last N minutes instead of a stored day (0 = daily; ignored with --date)")
 	return cmd
 }
 
@@ -965,14 +1012,15 @@ func jamRecordEvent(db *store.Store, id, name string, data map[string]any) (*jam
 func newJamCheckCmd(flags *rootFlags) *cobra.Command {
 	var dbPath string
 	var staleHours float64
-	var hotspotMinHexes, hotspotMinAircraft, minHistoryDays int
+	var hotspotMinHexes, hotspotMinAircraft, minHistoryDays, windowMin, liveMinAircraft int
 	var atDate string
 	cmd := &cobra.Command{
 		Use:   "check",
 		Short: "Diff the latest stored day against watched areas and history, and record new events",
 		Long: "Detects jamming.threshold_crossed and jamming.cleared for each watched area, jamming.new_hotspot for clusters with no recent history, and data.feed_stale when the feed misses its refresh. " +
-			"Events are deduplicated in the local store, so running check repeatedly only returns events that are new. Run history-sync first.",
-		Example:     "  gpsjam-pp-cli history-sync && gpsjam-pp-cli check",
+			"Events are deduplicated in the local store, so running check repeatedly only returns events that are new. Run history-sync first. " +
+			"With --window-min, watched areas and new hotspots are judged on the feed's live window of the last N minutes instead of the whole day, so alerts fire (and clear) within minutes; a watch whose area has no aircraft in the window keeps its state.",
+		Example:     "  gpsjam-pp-cli history-sync && gpsjam-pp-cli check\n  gpsjam-pp-cli check --window-min 15",
 		Args:        cobra.NoArgs,
 		Annotations: jamLocalWrite(),
 		RunE: func(cmd *cobra.Command, args []string) error {
@@ -989,6 +1037,22 @@ func newJamCheckCmd(flags *rootFlags) *cobra.Command {
 			if atDate != "" {
 				date = atDate // replay an earlier day (backtesting, demos)
 			}
+			// Live window (all areas, fetched once). Falls back to the stored
+			// day when the feed has no live window.
+			var live *jamLiveWindow
+			var notes []string
+			if windowMin > 0 && atDate == "" {
+				live, err = jamFetchLive(ctx, flags, [4]float64{-180, -90, 180, 90}, windowMin, 1)
+				switch {
+				case errors.Is(err, errJamLiveUnavailable):
+					notes = append(notes, "feed has no live window; checked the latest stored day")
+					live = nil
+				case err != nil:
+					return err
+				case len(live.Hexes) == 0:
+					notes = append(notes, fmt.Sprintf("live window of %d min has no aircraft (collector down or just started); watch states kept", windowMin))
+				}
+			}
 			var events []*jamEvent
 			add := func(e *jamEvent, err error) error {
 				if err != nil {
@@ -1003,6 +1067,10 @@ func newJamCheckCmd(flags *rootFlags) *cobra.Command {
 			// Feed freshness: a daily feed should have yesterday's day by early UTC morning.
 			day, _ := time.Parse("2006-01-02", date)
 			ageH := time.Since(day.Add(24 * time.Hour)).Hours()
+			evalDate := date
+			if live != nil {
+				evalDate = live.Date()
+			}
 			if ageH > staleHours && atDate == "" {
 				if err := add(jamRecordEvent(db, "feed_stale:"+date, "data.feed_stale", map[string]any{
 					"latest_date": date, "hours_since_day_end": round2(ageH), "expected_within_hours": staleHours,
@@ -1017,8 +1085,17 @@ func newJamCheckCmd(flags *rootFlags) *cobra.Command {
 				return err
 			}
 			for _, w := range ws {
-				hexes, err := jamHexesIn(db, w.BBox, date, date, w.MinAircraft)
-				if err != nil {
+				var hexes []jamHex
+				if live != nil {
+					minAc := w.MinAircraft
+					if minAc > liveMinAircraft {
+						minAc = liveMinAircraft
+					}
+					hexes = jamFilterBBox(live.Hexes, w.BBox, minAc)
+					if len(hexes) == 0 {
+						continue // no data is not "cleared": keep the previous state
+					}
+				} else if hexes, err = jamHexesIn(db, w.BBox, date, date, w.MinAircraft); err != nil {
 					return err
 				}
 				over, ac, bad := 0, 0, 0
@@ -1046,21 +1123,35 @@ func newJamCheckCmd(flags *rootFlags) *cobra.Command {
 					prev = "normal"
 				}
 				data := map[string]any{
-					"watch_id": w.ID, "watch_name": w.Name, "date": date, "threshold_pct": w.ThresholdPct,
+					"watch_id": w.ID, "watch_name": w.Name, "date": evalDate, "threshold_pct": w.ThresholdPct,
 					"hexes_over": over, "hexes_total": len(hexes), "area_bad_pct": areaPct, "bbox": w.BBox,
 					"worst_hex": map[string]any{"h3": worst.H3, "bad_pct": worst.BadPct, "lat": worst.Lat, "lon": worst.Lon, "aircraft": worst.Aircraft},
 				}
-				if state != prev && w.LastDate != date {
+				// Daily: one transition per watch per day. Live: a transition can
+				// happen any time, so the event id carries the window end minute.
+				stamp := date
+				changed := state != prev && w.LastDate != date
+				if live != nil {
+					for k, v := range jamLiveFields(live) {
+						data[k] = v
+					}
+					stamp = live.To
+					if len(stamp) >= 16 {
+						stamp = stamp[:16]
+					}
+					changed = state != prev
+				}
+				if changed {
 					name := "jamming.threshold_crossed"
 					if state == "normal" {
 						name = "jamming.cleared"
 					}
-					if err := add(jamRecordEvent(db, fmt.Sprintf("%s:%s:%s", name, w.ID, date), name, data)); err != nil {
+					if err := add(jamRecordEvent(db, fmt.Sprintf("%s:%s:%s", name, w.ID, stamp), name, data)); err != nil {
 						return err
 					}
 				}
 				if _, err := db.DB().Exec(`INSERT OR REPLACE INTO jam_watch_state (watch_id, state, last_date, hexes_over, area_bad_pct, updated_at) VALUES (?,?,?,?,?,?)`,
-					w.ID, state, date, over, areaPct, jamNow()); err != nil {
+					w.ID, state, stamp, over, areaPct, jamNow()); err != nil {
 					return err
 				}
 			}
@@ -1072,33 +1163,90 @@ func newJamCheckCmd(flags *rootFlags) *cobra.Command {
 			if err := db.DB().QueryRow(`SELECT COUNT(*) FROM jam_day WHERE date < ?`, date).Scan(&priorDays); err != nil {
 				return err
 			}
-			hs := []jamHotspot{}
+			// Live mode checks the live window first (fast), then the stored
+			// day so far (more aircraft per hex, so small clusters still show).
+			// Nearby duplicates are dropped below.
+			type hsSet struct {
+				hs   []jamHotspot
+				live bool
+			}
+			var sets []hsSet
 			if priorDays >= minHistoryDays {
-				if hs, err = jamComputeHotspots(db, [4]float64{-180, -90, 180, 90}, date, hotspotMinAircraft, 14, 3); err != nil {
+				if live != nil {
+					minAc := hotspotMinAircraft
+					if minAc > liveMinAircraft {
+						minAc = liveMinAircraft
+					}
+					hexes := jamFilterBBox(live.Hexes, [4]float64{-180, -90, 180, 90}, minAc)
+					lhs, err := jamHotspotsFrom(db, hexes, [4]float64{-180, -90, 180, 90}, evalDate, minAc, 14, 3)
+					if err != nil {
+						return err
+					}
+					sets = append(sets, hsSet{lhs, true})
+				}
+				dhs, err := jamComputeHotspots(db, [4]float64{-180, -90, 180, 90}, date, hotspotMinAircraft, 14, 3)
+				if err != nil {
 					return err
 				}
+				sets = append(sets, hsSet{dhs, false})
 			}
 			newOnes := []jamHotspot{}
-			for _, h := range hs {
-				if h.Status == "new" && h.Hexes >= hotspotMinHexes && h.HighHexes > 0 {
-					newOnes = append(newOnes, h)
+			fromLive := map[string]bool{}
+			for _, set := range sets {
+				for _, h := range set.hs {
+					if h.Status == "new" && h.Hexes >= hotspotMinHexes && h.HighHexes > 0 {
+						newOnes = append(newOnes, h)
+						if _, seen := fromLive[h.ID+h.FirstSeen]; !seen {
+							fromLive[h.ID+h.FirstSeen] = set.live
+						}
+					}
 				}
 			}
 			jamLabelRegions(ctx, flags, newOnes)
+			// A hotspot's centroid (and so its id) shifts between checks, most
+			// of all on short live windows. Skip one that lies near a hotspot
+			// already reported in the last 24 hours.
+			recent, err := jamRecentHotspotEvents(db, 24*time.Hour)
+			if err != nil {
+				return err
+			}
 			for _, h := range newOnes {
-				if err := add(jamRecordEvent(db, fmt.Sprintf("new_hotspot:%s:%s", h.ID, h.FirstSeen), "jamming.new_hotspot", map[string]any{
-					"hotspot_id": h.ID, "date": date, "first_seen": h.FirstSeen, "lat": h.Lat, "lon": h.Lon, "region": h.Region,
+				if jamNearAny(h.Lat, h.Lon, recent, jamLinkKm(db)*1.5) {
+					continue
+				}
+				recent = append(recent, [2]float64{h.Lat, h.Lon})
+				hsDate := date
+				if fromLive[h.ID+h.FirstSeen] {
+					hsDate = evalDate
+				}
+				data := map[string]any{
+					"hotspot_id": h.ID, "date": hsDate, "first_seen": h.FirstSeen, "lat": h.Lat, "lon": h.Lon, "region": h.Region,
 					"hexes": h.Hexes, "high_hexes": h.HighHexes, "max_bad_pct": h.MaxBadPct, "mean_bad_pct": h.MeanBadPct, "bbox": h.BBox,
-				})); err != nil {
+				}
+				if fromLive[h.ID+h.FirstSeen] {
+					for k, v := range jamLiveFields(live) {
+						data[k] = v
+					}
+				}
+				if err := add(jamRecordEvent(db, fmt.Sprintf("new_hotspot:%s:%s", h.ID, h.FirstSeen), "jamming.new_hotspot", data)); err != nil {
 					return err
 				}
 			}
 			if events == nil {
 				events = []*jamEvent{}
 			}
-			out := map[string]any{"date": date, "watches_checked": len(ws), "new_events": events}
+			out := map[string]any{"date": evalDate, "watches_checked": len(ws), "new_events": events}
+			if live != nil {
+				for k, v := range jamLiveFields(live) {
+					out[k] = v
+				}
+				out["live_hexes"] = len(live.Hexes)
+			}
 			if priorDays < minHistoryDays {
-				out["note"] = fmt.Sprintf("new-hotspot detection waits for %d days of history (have %d)", minHistoryDays, priorDays)
+				notes = append(notes, fmt.Sprintf("new-hotspot detection waits for %d days of history (have %d)", minHistoryDays, priorDays))
+			}
+			if len(notes) > 0 {
+				out["note"] = strings.Join(notes, "; ")
 			}
 			return jamPrint(cmd, out)
 		},
@@ -1109,6 +1257,8 @@ func newJamCheckCmd(flags *rootFlags) *cobra.Command {
 	cmd.Flags().StringVar(&atDate, "date", "", "Evaluate this stored day instead of the latest (replay/backtest)")
 	cmd.Flags().IntVar(&hotspotMinAircraft, "hotspot-min-aircraft", 10, "Hexes need this many aircraft to count toward a new hotspot")
 	cmd.Flags().IntVar(&minHistoryDays, "min-history-days", 7, "Days of history needed before new-hotspot events fire")
+	cmd.Flags().IntVar(&windowMin, "window-min", 0, "Judge watches and new hotspots on the feed's live window of the last N minutes (0 = latest stored day)")
+	cmd.Flags().IntVar(&liveMinAircraft, "live-min-aircraft", jamLiveDefaultMinAircraft, "With --window-min, caps each watch's and the hotspot aircraft floor at this value (short windows see fewer aircraft)")
 	return cmd
 }
 

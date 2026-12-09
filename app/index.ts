@@ -27,7 +27,7 @@ const server = new MCPServer<GpsjamUser>({
   version: "0.1.0",
   description: "GPS/GNSS interference monitoring and analysis from ADS-B integrity data: maps, trends, route checks, watched areas, events and skills.",
   instructions: [
-    "Daily GPS interference index on an H3 hex grid. A hex's level is the share of aircraft reporting low position integrity: low < 2%, medium 2-10%, high > 10%.",
+    "GPS interference index on an H3 hex grid, live (the last few minutes of ADS-B sweeps, the default for jam_current and jam_hotspots) and per UTC day (history, trends, routes). A hex's level is the share of aircraft reporting low position integrity: low < 2%, medium 2-10%, high > 10%.",
     "Low integrity is an interference indicator, not proof of jamming (spoofing and avionics faults look the same); say so when reporting, and mention aircraft counts.",
     "Start with jam_hotspots or jam_current for 'where is jamming now', jam_trend for 'what changed', route_exposure for flight routes, and watch_* for alerting.",
     "For alerts, subscribe to the MCP Events jamming.threshold_crossed / jamming.new_hotspot, or poll jam_events_since.",
@@ -98,6 +98,14 @@ const mapOutput = z.object({
   title: z.string(),
   area: z.string(),
   date: z.string(),
+  live: z.boolean().optional().describe("True when the map shows the live window, not a whole UTC day"),
+  window_min: z.number().optional().describe("Live window length in minutes"),
+  window_from: z.string().optional(),
+  window_to: z.string().optional(),
+  sweeps: z.number().optional().describe("Collector sweeps inside the live window"),
+  note: z.string().optional(),
+  refresh_sec: z.number().optional().describe("How often the view reloads a live map"),
+  request: z.record(z.string(), z.any()).optional().describe("Arguments the view uses to refresh this map"),
   bbox: bbox.optional(),
   counts: z.object({ low: z.number(), medium: z.number(), high: z.number() }).optional(),
   hexes: z.array(hex),
@@ -212,6 +220,125 @@ function fail(e: unknown) {
 const levelSummary = (c?: { low: number; medium: number; high: number }) =>
   c ? `${c.high} high, ${c.medium} medium, ${c.low} low hexes` : "";
 
+// ------------------------------------------------------------------ live window
+// The feed keeps every collector sweep for a few hours (/v1/live). Maps and
+// alerts use the last GPSJAM_LIVE_WINDOW_MIN minutes of it by default, so they
+// show what is happening now rather than the whole UTC day so far.
+
+const envNum = (name: string, dflt: number) => {
+  const v = Number(process.env[name] ?? "");
+  return process.env[name] !== undefined && process.env[name] !== "" && Number.isFinite(v) ? v : dflt;
+};
+const LIVE_WINDOW_MIN = envNum("GPSJAM_LIVE_WINDOW_MIN", 15);
+const LIVE_MIN_AIRCRAFT = envNum("GPSJAM_LIVE_MIN_AIRCRAFT", 3);
+const LIVE_CHECK_SEC = envNum("GPSJAM_LIVE_CHECK_SEC", 120);
+const ALERTS_FROM_LIVE = LIVE_WINDOW_MIN > 0 && (process.env.GPSJAM_ALERTS_FROM ?? "live") !== "daily";
+const LIVE_REFRESH_SEC = envNum("GPSJAM_LIVE_REFRESH_SEC", 60);
+
+const windowInput = z
+  .number()
+  .int()
+  .min(0)
+  .max(360)
+  .optional()
+  .describe(`Live window in minutes. Default ${LIVE_WINDOW_MIN || 0} (${LIVE_WINDOW_MIN ? "the last minutes of collector sweeps" : "live is off"}). 0 = the whole UTC day so far. Ignored when date is given.`);
+
+/** Window to use for a request: undefined = daily. */
+function pickWindow(window_min: number | undefined, date: string | undefined) {
+  if (date) return undefined;
+  const w = window_min ?? LIVE_WINDOW_MIN;
+  return w > 0 ? w : undefined;
+}
+
+const isLiveUnavailable = (e: unknown) => /no live window/i.test(String((e as Error)?.message ?? e));
+
+/** Run a CLI map command on the live window, falling back to the stored day when the feed has no live data. */
+async function liveOrDaily(args: string[], area: Record<string, any>, win: number | undefined) {
+  if (win) {
+    try {
+      const r = await cli([...args, ...flags({ ...area, window_min: win, min_aircraft: LIVE_MIN_AIRCRAFT })]);
+      if (r.sweeps > 0) return { r, note: undefined };
+      const d = await cli([...args, ...flags(area)]);
+      return { r: d, note: `No aircraft in the last ${win} minutes (the collector may be starting or down); showing the whole UTC day instead.` };
+    } catch (e) {
+      if (!isLiveUnavailable(e)) throw e;
+      const d = await cli([...args, ...flags(area)]);
+      return { r: d, note: "This feed has no live window; showing the whole UTC day." };
+    }
+  }
+  return { r: await cli([...args, ...flags(area)]), note: undefined };
+}
+
+const liveMeta = (r: any) =>
+  r.live
+    ? { live: true, window_min: r.window_min, window_from: r.window_from, window_to: r.window_to, sweeps: r.sweeps, refresh_sec: LIVE_REFRESH_SEC }
+    : { live: false };
+
+const hhmm = (iso?: string) => (iso ? `${iso.slice(11, 16)} UTC` : "");
+const whenText = (r: any) => (r.live ? `last ${r.window_min} min (to ${hhmm(r.window_to)}, ${r.sweeps} sweep(s))` : `UTC day ${r.date}`);
+
+interface CurrentArgs { region?: string; bbox?: string; watch?: string; min_level?: "low" | "medium" | "high"; date?: string; window_min?: number }
+async function buildCurrent({ region, bbox, watch, min_level = "medium", date, window_min }: CurrentArgs) {
+  const win = pickWindow(window_min, date);
+  // Fetch low too so the map shows coverage; the agent text lists only >= min_level.
+  const { r, note } = await liveOrDaily(["jam-current"], { region, bbox, watch, date, min_level: "low", limit: 0 }, win);
+  const synthetic = await isSynthetic();
+  const rank = { low: 0, medium: 1, high: 2 } as const;
+  const hits = (r.hexes ?? []).filter((h: any) => rank[h.level as keyof typeof rank] >= rank[min_level]);
+  const top = hits.slice(0, 15).map((h: any) => `${h.h3} (${h.lat},${h.lon}) ${h.level} ${h.bad_pct}% of ${h.aircraft} aircraft`);
+  const data = {
+    mode: "current" as const,
+    title: `GPS interference, ${r.area}`,
+    area: r.area,
+    date: r.date,
+    ...liveMeta(r),
+    ...(note ? { note } : {}),
+    request: { region, bbox, watch, min_level, window_min: win ?? 0, date },
+    bbox: r.bbox,
+    counts: r.counts,
+    hexes: r.hexes ?? [],
+    synthetic,
+    ...basemap(),
+  };
+  const text =
+    `${r.area}, ${whenText(r)}: ${levelSummary(r.counts)}. ${hits.length} hexes at ${min_level} or above.` +
+    (note ? `\n${note}` : "") +
+    (top.length ? `\nWorst:\n- ${top.join("\n- ")}` : "") +
+    (r.live ? `\nLive window counts are small (hexes need ${r.min_aircraft}+ aircraft); a single bad aircraft can make a hex high.` : "") +
+    (synthetic ? "\nNOTE: synthetic development data, not real-world." : "");
+  return { data, text };
+}
+
+interface HotspotArgs { region?: string; bbox?: string; top?: number; date?: string; window_min?: number }
+async function buildHotspots({ region, bbox, top = 10, date, window_min }: HotspotArgs) {
+  const win = pickWindow(window_min, date);
+  const { r: hs, note } = await liveOrDaily(["hotspots"], { region, bbox, top, date }, win);
+  const cur = await cli(["jam-current", ...flags({ region, bbox, date: hs.live ? undefined : hs.date, min_level: "low", limit: 0, window_min: hs.live ? hs.window_min : undefined, min_aircraft: hs.live ? LIVE_MIN_AIRCRAFT : undefined })]);
+  const synthetic = await isSynthetic();
+  hs.hotspots ??= [];
+  const data = {
+    mode: "hotspots" as const,
+    title: `Hotspots, ${hs.area}`,
+    area: hs.area,
+    date: hs.date,
+    ...liveMeta(hs),
+    ...(note ? { note } : {}),
+    request: { region, bbox, top, window_min: win ?? 0, date },
+    bbox: cur.bbox,
+    counts: cur.counts,
+    hexes: cur.hexes ?? [],
+    hotspots: hs.hotspots,
+    synthetic,
+    ...basemap(),
+  };
+  const lines = hs.hotspots.map(
+    (h: any, i: number) =>
+      `${i + 1}. ${h.region || "?"} near ${h.lat},${h.lon}: ${h.status}, ${h.hexes} hexes (${h.high_hexes} high), max ${h.max_bad_pct}%, first seen ${h.first_seen}`
+  );
+  const text = `${hs.count} hotspots, ${whenText(hs)} (${hs.area}):\n${lines.join("\n")}` + (note ? `\n${note}` : "") + (synthetic ? "\nNOTE: synthetic development data." : "");
+  return { data, text };
+}
+
 // ------------------------------------------------------------------ tools
 
 export const jamStatus = server.tool(
@@ -224,7 +351,14 @@ export const jamStatus = server.tool(
   async () => {
     try {
       const [status, regs] = await Promise.all([feedStatus(), regions()]);
-      const data = { feed: status, regions: regs, scheduler: scheduler.last ?? null, webhooks: webhookTargets(), base_url: BASE_URL };
+      const data = {
+        feed: status,
+        regions: regs,
+        live: { window_min: LIVE_WINDOW_MIN, min_aircraft: LIVE_MIN_AIRCRAFT, alerts_from: ALERTS_FROM_LIVE ? "live" : "daily", check_every_s: ALERTS_FROM_LIVE ? LIVE_CHECK_SEC : null, last_check: scheduler.lastLiveCheck ?? null },
+        scheduler: scheduler.last ?? null,
+        webhooks: webhookTargets(),
+        base_url: BASE_URL,
+      };
       return {
         content: [{ type: "text" as const, text: JSON.stringify(data, null, 2) }],
       };
@@ -238,39 +372,21 @@ export const jamCurrent = server.tool(
   {
     name: "jam_current",
     title: "Jamming map",
-    description: "Where GPS interference is now: hexes at or above a level for the latest day (or a given date) in a region, bbox or watched area, shown on an interactive map.",
+    description:
+      "Where GPS interference is now: hexes at or above a level in a region, bbox or watched area, shown on an interactive map. By default it covers the live window (the last few minutes of collector sweeps); window_min=0 gives the whole UTC day so far, and date gives a past day.",
     inputSchema: z.object({
       ...areaInput,
       min_level: level.default("medium").describe("Lowest level to return"),
-      date: z.string().optional().describe("UTC day YYYY-MM-DD; default latest"),
+      window_min: windowInput,
+      date: z.string().optional().describe("UTC day YYYY-MM-DD; default: live window (or latest day when live is off)"),
     }),
     outputSchema: mapOutput,
     view: mapView("jam-map", "H3 interference map coloured by level; click a hex for its history"),
     annotations: readOnly,
   },
-  async ({ region, bbox, watch, min_level, date }) => {
+  async (args) => {
     try {
-      // Fetch low too so the map shows coverage; the agent text lists only >= min_level.
-      const r = await cli(["jam-current", ...flags({ region, bbox, watch, date, min_level: "low", limit: 0 })]);
-      const synthetic = await isSynthetic();
-      const rank = { low: 0, medium: 1, high: 2 } as const;
-      const hits = (r.hexes ?? []).filter((h: any) => rank[h.level as keyof typeof rank] >= rank[min_level]);
-      const top = hits.slice(0, 15).map((h: any) => `${h.h3} (${h.lat},${h.lon}) ${h.level} ${h.bad_pct}% of ${h.aircraft} aircraft`);
-      const data = {
-        mode: "current" as const,
-        title: `GPS interference, ${r.area}`,
-        area: r.area,
-        date: r.date,
-        bbox: r.bbox,
-        counts: r.counts,
-        hexes: (r.hexes ?? []),
-        synthetic,
-        ...basemap(),
-      };
-      const text =
-        `${r.area} on ${r.date}: ${levelSummary(r.counts)}. ${hits.length} hexes at ${min_level} or above.` +
-        (top.length ? `\nWorst:\n- ${top.join("\n- ")}` : "") +
-        (synthetic ? "\nNOTE: synthetic development data, not real-world." : "");
+      const { data, text } = await buildCurrent(args);
       return result(data, text);
     } catch (e) {
       return fail(e);
@@ -282,40 +398,53 @@ export const jamHotspots = server.tool(
   {
     name: "jam_hotspots",
     title: "Jamming hotspots",
-    description: "Top N interference hotspots (clusters of medium/high hexes) for a day, each marked new or persistent, on a map.",
+    description:
+      "Top N interference hotspots (clusters of medium/high hexes), each marked new or persistent against daily history, on a map. By default it clusters the live window (the last few minutes); window_min=0 gives the whole UTC day so far, and date gives a past day.",
     inputSchema: z.object({
       region: areaInput.region,
       bbox: areaInput.bbox,
       top: z.number().int().min(1).max(50).default(10),
-      date: z.string().optional().describe("UTC day YYYY-MM-DD; default latest"),
+      window_min: windowInput,
+      date: z.string().optional().describe("UTC day YYYY-MM-DD; default: live window (or latest day when live is off)"),
     }),
     outputSchema: mapOutput,
     view: mapView("hotspot-map", "H3 interference map with numbered hotspots"),
     annotations: readOnly,
   },
-  async ({ region, bbox, top, date }) => {
+  async (args) => {
     try {
-      const hs = await cli(["hotspots", ...flags({ region, bbox, top, date })]);
-      const cur = await cli(["jam-current", ...flags({ region, bbox, date: hs.date, min_level: "low", limit: 0 })]);
-      const synthetic = await isSynthetic();
-      const data = {
-        mode: "hotspots" as const,
-        title: `Hotspots, ${hs.area}`,
-        area: hs.area,
-        date: hs.date,
-        bbox: cur.bbox,
-        counts: cur.counts,
-        hexes: (cur.hexes ?? []),
-        hotspots: hs.hotspots,
-        synthetic,
-        ...basemap(),
-      };
-      hs.hotspots ??= [];
-      const lines = hs.hotspots.map(
-        (h: any, i: number) =>
-          `${i + 1}. ${h.region || "?"} near ${h.lat},${h.lon}: ${h.status}, ${h.hexes} hexes (${h.high_hexes} high), max ${h.max_bad_pct}%, first seen ${h.first_seen}`
-      );
-      return result(data, `${hs.count} hotspots on ${hs.date} (${hs.area}):\n${lines.join("\n")}` + (synthetic ? "\nNOTE: synthetic development data." : ""));
+      const { data, text } = await buildHotspots(args);
+      return result(data, text);
+    } catch (e) {
+      return fail(e);
+    }
+  }
+);
+
+// App-only: the map view calls this to auto-refresh the live window and to
+// switch between the live window and the whole day.
+export const mapRefresh = server.tool(
+  {
+    name: "map_refresh",
+    description: "Reload a jam_current or jam_hotspots map (map view helper)",
+    inputSchema: z.object({
+      mode: z.enum(["current", "hotspots"]),
+      region: z.string().optional(),
+      bbox: z.string().optional(),
+      watch: z.string().optional(),
+      min_level: level.optional(),
+      top: z.number().int().min(1).max(50).optional(),
+      window_min: z.number().int().min(0).max(360).optional(),
+      date: z.string().optional(),
+    }),
+    outputSchema: mapOutput,
+    visibility: "app",
+    annotations: readOnly,
+  },
+  async ({ mode, ...args }) => {
+    try {
+      const { data, text } = mode === "hotspots" ? await buildHotspots(args) : await buildCurrent(args);
+      return result(data, text);
     } catch (e) {
       return fail(e);
     }
@@ -494,7 +623,7 @@ export const watchAdd = server.tool(
   async (args) => {
     try {
       const w = await cli(["watch", "add", ...flags(args)]);
-      await cli(["check"]).then((c) => scheduler.deliver(c.new_events)).catch(() => {});
+      await scheduler.check().then((c) => scheduler.deliver(c.new_events)).catch(() => {});
       return { content: [{ type: "text" as const, text: `Watching "${w.name}" (id ${w.id}), threshold ${w.threshold_pct}%, bbox ${JSON.stringify(w.bbox)}.` }] };
     } catch (e) {
       return fail(e);
@@ -606,7 +735,7 @@ server.resourceTemplate(
     name: "area-latest",
     uriTemplate: "gpsjam://area/{id}/latest",
     title: "Watched area: latest snapshot",
-    description: "Latest state of one watched area: alert state, trend vs baselines and worst hexes. Updated (notifications/resources/updated) when it changes.",
+    description: "Latest state of one watched area: alert state, trend vs baselines and worst hexes (in the live window when alerts use it). Updated (notifications/resources/updated) when it changes.",
     mimeType: "application/json",
   },
   async (uri, { id }) => {
@@ -614,10 +743,10 @@ server.resourceTemplate(
     const [list, trend, cur] = await Promise.all([
       cli(["watch", "list"]),
       cli(["trend", "--watch", watchId, "--days", "7"]),
-      cli(["jam-current", "--watch", watchId, "--min-level", "medium", "--limit", "10"]),
+      liveOrDaily(["jam-current"], { watch: watchId, min_level: "medium", limit: 10 }, ALERTS_FROM_LIVE ? LIVE_WINDOW_MIN : undefined).then((x) => x.r),
     ]);
     const w = list.watches.find((x: any) => x.id === watchId);
-    const body = { watch: w, date: cur.date, counts: cur.counts, worst_hexes: (cur.hexes ?? []), trend: { latest: trend.latest, baseline_7d: trend.baseline_7d, change_pct_vs_7d: trend.change_pct_vs_7d, direction: trend.direction_vs_7d } };
+    const body = { watch: w, date: cur.date, ...liveMeta(cur), counts: cur.counts, worst_hexes: (cur.hexes ?? []), trend: { latest: trend.latest, baseline_7d: trend.baseline_7d, change_pct_vs_7d: trend.change_pct_vs_7d, direction: trend.direction_vs_7d } };
     return { contents: [{ uri: uri.href, mimeType: "application/json", text: JSON.stringify(body, null, 2) }] };
   }
 );
@@ -706,6 +835,9 @@ const handles = registerEvents(server);
 const scheduler = new Scheduler(server, handles, {
   intervalMin: Number(process.env.GPSJAM_SYNC_INTERVAL_MIN ?? 60),
   days: Number(process.env.GPSJAM_HISTORY_DAYS ?? 60),
+  liveWindowMin: ALERTS_FROM_LIVE ? LIVE_WINDOW_MIN : 0,
+  liveCheckSec: LIVE_CHECK_SEC,
+  liveMinAircraft: LIVE_MIN_AIRCRAFT,
 });
 if (process.env.GPSJAM_SCHEDULER !== "off") scheduler.start();
 

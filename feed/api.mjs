@@ -61,6 +61,7 @@ function filterRows(rows, q, regions) {
  *   day(date): row[] | undefined            rows from makeRow
  *   status(): object                        extra status fields (source, resolution, refreshed_at, synthetic, ...)
  *   history?(h3, from, to): row[]           optional fast path
+ *   live?(windowMin): { from, to, sweeps, rows }   optional rolling window (/v1/live)
  *   dev?: { [path]: () => object }          extra POST endpoints (dev only)
  * }
  */
@@ -84,6 +85,21 @@ export function serve(backend, { port = 8787, apiKey = "", regions = REGIONS, la
       const limit = Math.min(Number(q.get("limit") || 5000), 20000);
       const offset = Number(q.get("offset") || 0);
       return { date, resolution: backend.status().resolution, total: out.length, offset, limit, has_more: offset + limit < out.length, hexes: out.slice(offset, offset + limit) };
+    }
+    if (p === "/v1/live") {
+      if (!backend.live) throw httpErr(404, "this feed has no live window; use /v1/interference");
+      const max = backend.status().live?.max_window_min ?? 1440;
+      const windowMin = Number(q.get("window_min") || 15);
+      if (!Number.isFinite(windowMin) || windowMin <= 0 || windowMin > max) throw httpErr(400, `window_min must be between 1 and ${max}`);
+      const w = backend.live(windowMin);
+      const out = filterRows(w.rows, q, regions);
+      const limit = Math.min(Number(q.get("limit") || 5000), 20000);
+      const offset = Number(q.get("offset") || 0);
+      return {
+        window_min: windowMin, from: w.from, to: w.to, sweeps: w.sweeps,
+        resolution: backend.status().resolution, total: out.length, offset, limit, has_more: offset + limit < out.length,
+        hexes: out.slice(offset, offset + limit),
+      };
     }
     const m = p.match(/^\/v1\/interference\/([0-9a-f]{15})\/history$/);
     if (m) {

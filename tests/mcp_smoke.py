@@ -12,10 +12,18 @@ assert tools["hex_history"]["_meta"]["ui"]["visibility"] == ["app"], tools["hex_
 assert tools["jam_current"]["_meta"]["ui"]["resourceUri"].startswith("ui://"), tools["jam_current"]["_meta"]
 ok(f"tools/list: {len(tools)} tools, views bound, hex_history app-only")
 
+assert tools["map_refresh"]["_meta"]["ui"]["visibility"] == ["app"], tools["map_refresh"]["_meta"]
 r = tool("jam_current", {"region": "baltic"})
 sc = r["structuredContent"]; assert sc["hexes"] and sc["counts"]["high"] > 0
-ok(f"jam_current baltic: {sc['counts']} on {sc['date']}")
-r = tool("jam_hotspots", {"top": 5})
+assert sc["live"] is True and sc["window_min"] == 15 and sc["request"]["window_min"] == 15, {k: sc.get(k) for k in ("live", "window_min", "request")}
+ok(f"jam_current baltic (live, last {sc['window_min']} min): {sc['counts']}; " + r["content"][0]["text"].splitlines()[0])
+r = tool("jam_current", {"region": "baltic", "window_min": 0})
+sc_day = r["structuredContent"]; assert sc_day["live"] is False and sc_day["counts"]["high"] > 0
+ok(f"jam_current baltic (whole day): {sc_day['counts']} on {sc_day['date']}")
+r = tool("map_refresh", {"mode": "hotspots", "window_min": 15, "top": 5})
+assert r["structuredContent"]["live"] is True and r["structuredContent"]["mode"] == "hotspots"
+ok(f"map_refresh (app-only) live hotspots: {len(r['structuredContent']['hotspots'])}")
+r = tool("jam_hotspots", {"top": 5, "window_min": 0})
 hs = r["structuredContent"]["hotspots"]; assert any(h["status"] == "new" for h in hs)
 ok("jam_hotspots: " + "; ".join(f"{h['region']} {h['status']}" for h in hs))
 r = tool("jam_hotspots", {"bbox": "-40,30,-30,40"})

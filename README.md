@@ -69,6 +69,11 @@ To trigger a demo alert on the synthetic feed: `curl -X POST localhost:8787/v1/_
 | `GPSJAM_CLI` | `../cli/bin/gpsjam-pp-cli` | Path to the printed CLI |
 | `GPSJAM_HOME` | `app/.gpsjam-data` | CLI config, cache and SQLite store |
 | `GPSJAM_SYNC_INTERVAL_MIN` | `60` | Scheduler period (0 = only at start and via `jam_sync`) |
+| `GPSJAM_LIVE_WINDOW_MIN` | `15` | Live window: `jam_current`, `jam_hotspots` and alerts use the last N minutes of sweeps (0 = whole UTC day, the old behaviour) |
+| `GPSJAM_LIVE_MIN_AIRCRAFT` | `3` | Aircraft a hex needs in the live window. Short windows see few aircraft, so this is lower than the daily floors |
+| `GPSJAM_LIVE_CHECK_SEC` | `120` | How often alerts are re-checked against the live window between syncs (0 = only with each sync) |
+| `GPSJAM_ALERTS_FROM` | `live` | `live` judges watches and new hotspots on the live window; `daily` uses the whole UTC day |
+| `GPSJAM_LIVE_REFRESH_SEC` | `60` | How often an open live map reloads itself |
 | `GPSJAM_HISTORY_DAYS` | `60` | Days of history kept in sync |
 | `GPSJAM_SCHEDULER` | on | `off` disables the scheduler |
 | `GPSJAM_SLACK_WEBHOOK_URL` | none | Slack incoming webhook for alerts |
@@ -83,7 +88,9 @@ To trigger a demo alert on the synthetic feed: `curl -X POST localhost:8787/v1/_
 
 ## MCP surface
 
-Tools: `jam_status`, `jam_current` (map), `jam_hotspots` (map), `jam_trend` (chart), `jam_history`, `route_exposure` (map), `watch_add`, `watch_list` (manager view), `watch_remove`, `jam_events_since`, `jam_sync`. App-only tools: `hex_history`, `watch_list_data`.
+`jam_current` and `jam_hotspots` show the live window (the last 15 minutes) by default, with a "Last 15 min / Today" switch in the map that reloads every minute while live. `window_min: 0` gives the whole UTC day so far, and `date` gives a past day. Trends, history and route checks stay daily.
+
+Tools: `jam_status`, `jam_current` (map), `jam_hotspots` (map), `jam_trend` (chart), `jam_history`, `route_exposure` (map), `watch_add`, `watch_list` (manager view), `watch_remove`, `jam_events_since`, `jam_sync`. App-only tools: `hex_history`, `watch_list_data`, `map_refresh`.
 
 Events: `jamming.threshold_crossed`, `jamming.cleared` (filter `watch_id`), `jamming.new_hotspot` (filter `region`), `data.feed_stale`.
 
@@ -93,6 +100,7 @@ Skills and prompts: `jamming-daily-brief`, `jamming-incident-triage`, `route-ris
 
 ## Detection rules (cli `check`)
 
+- **Live window (default)**: `check --window-min 15` judges watches and new hotspots on the feed's last 15 minutes of sweeps (`/v1/live`) instead of the whole day, and runs every `GPSJAM_LIVE_CHECK_SEC`. Each watch's `min_aircraft` is capped at `GPSJAM_LIVE_MIN_AIRCRAFT`. Event ids carry the minute, so an area can cross and clear more than once a day. A watch with no aircraft in the window keeps its state. New hotspots are looked for in both the live window and the stored day, and one within about 200 km of a hotspot already reported in the last 24 hours is not reported again. Live events carry `live`, `window_min`, `window_from` and `window_to`.
 - **threshold_crossed / cleared**: a watch is in alert when at least `min_hexes` hexes with at least `min_aircraft` aircraft are above `threshold_pct`. An event fires only when the state changes. Event ids include the day, so each event fires once.
 - **new_hotspot**: medium and high hexes within about 140 km (res 3) are clustered. A cluster is new when it was not active on enough days before the last 3 days of a 14-day lookback. A prior day counts as active only when at least 25% of the cluster's hexes (and at least 2) were active, so isolated noisy cells don't count. A new hotspot needs at least 3 hexes and at least 1 high hex.
 - **feed_stale**: fires when the latest day ended more than 30 hours ago.
@@ -100,7 +108,7 @@ Skills and prompts: `jamming-daily-brief`, `jamming-incident-triage`, `route-ris
 ## Data and licensing
 
 `spec/gpsjam-openapi.yaml` is the contract. There are three ways to supply it:
-- **Live public ADS-B** (`feed/adsb.mjs`): sweeps adsb.fi, adsb.lol or airplanes.live at about 1 request per second, and marks an aircraft "bad" in a hex if it reported NACp < 8 there that day (the gpsjam.org method). This is fine for internal use; those feeds are **non-commercial only**.
+- **Live public ADS-B** (`feed/adsb.mjs`): keeps each sweep for 6 hours and serves `/v1/live?window_min=N`, the same index over the last N minutes. It sweeps adsb.fi, adsb.lol or airplanes.live at about 1 request per second, and marks an aircraft "bad" in a hex if it reported NACp < 8 there that day (the gpsjam.org method). This is fine for internal use; those feeds are **non-commercial only**.
 - **gpsjam-style CSVs** (`GPSJAM_CSV_DIR` with `feed/server.mjs`), only with data you are licensed to use.
 - **A paid source** for client delivery. Use a readsb-compatible paid API through `ADSB_URL_TEMPLATE` and `ADSB_HEADERS`, or an adapter or reprint for a jamming API such as WorldMonitor or Spire ([docs/SETUP.md §7c](docs/SETUP.md#7-api-discovery-and-reprinting-with-cli-printing-press)).
 

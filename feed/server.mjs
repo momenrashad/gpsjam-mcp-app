@@ -142,13 +142,31 @@ function advanceOneDay() {
 
 if (CSV_DIR) loadCsvDir(CSV_DIR); else buildSynthetic();
 
+// Synthetic live window: the latest day's pattern with aircraft counts scaled to
+// the window length (busy cells keep a few aircraft even in short windows).
+function syntheticLive(windowMin) {
+  const to = Date.now();
+  const latest = dates().at(-1);
+  const scale = Math.min(1, windowMin / 240);
+  const rows = (store.get(latest) ?? []).map((r) => {
+    const aircraft = Math.max(1, Math.round(r.aircraft * scale));
+    const bad = Math.round((aircraft * r.bad_pct) / 100);
+    return makeRow(r.h3, aircraft - bad, bad, new Date(to).toISOString().slice(0, 10), aircraft * 4);
+  });
+  return { from: new Date(to - windowMin * 60_000).toISOString(), to: new Date(to).toISOString(), sweeps: Math.max(1, Math.round(windowMin / 5)), rows };
+}
+
 // ---- HTTP ----
 const dates = () => [...store.keys()].sort();
 serve(
   {
     dates,
     day: (d) => store.get(d),
-    status: () => ({ source, resolution: CSV_DIR ? csvRes : RES, refreshed_at: refreshedAt, synthetic: source === "synthetic" }),
+    live: CSV_DIR ? undefined : syntheticLive,
+    status: () => ({
+      source, resolution: CSV_DIR ? csvRes : RES, refreshed_at: refreshedAt, synthetic: source === "synthetic",
+      live: { available: !CSV_DIR, max_window_min: 1440 },
+    }),
     dev: CSV_DIR ? {} : { "/v1/_dev/advance": () => { advanceOneDay(); return { ok: true, latest_date: endDate }; } },
   },
   { port: PORT, apiKey: API_KEY, label: source }

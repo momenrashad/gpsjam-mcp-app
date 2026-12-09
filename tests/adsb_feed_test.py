@@ -1,6 +1,6 @@
 """Live-feed adapter test against a mock ADS-B aggregator (no network needed).
 Starts tests/mock_adsb.mjs and feed/adsb.mjs, runs one sweep, checks the API."""
-import json, os, subprocess, sys, tempfile, time, urllib.request
+import json, os, subprocess, sys, tempfile, time, urllib.error, urllib.request
 root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 tmp = tempfile.mkdtemp()
 procs = []
@@ -32,6 +32,16 @@ try:
     assert allhex["total"] > 200
     hist = get(f"/v1/interference/{near[0]['h3']}/history")
     assert hist["days"] and hist["days"][0]["level"] == "high"
+    live = get("/v1/live?window_min=15&min_level=high&limit=20000")
+    assert live["window_min"] == 15 and live["sweeps"] == 1, {k: live[k] for k in ("window_min", "sweeps", "total")}
+    lnear = [h for h in live["hexes"] if abs(h["lat"] - 54.7) < 2.5 and abs(h["lon"] - 20.5) < 4]
+    assert len(lnear) > 20 and len(lnear) == live["total"], (len(lnear), live["total"])
+    assert get("/v1/status")["live"]["available"] is True
+    try:
+        get("/v1/live?window_min=100000"); raise AssertionError("window over retention accepted")
+    except urllib.error.HTTPError as e:
+        assert e.code == 400
+    print(f"PASS adsb live window: {live['total']} high hexes in the last 15 min, all around the jamming zone")
     print(f"PASS adsb feed: {allhex['total']} hexes, {len(near)} high around the jamming zone, none elsewhere")
 finally:
     for p in procs: p.terminate()

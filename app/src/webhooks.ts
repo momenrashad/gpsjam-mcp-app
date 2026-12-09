@@ -41,15 +41,19 @@ async function post(url: string, body: string, headers: Record<string, string> =
   console.warn(`[gpsjam] webhook to ${new URL(url).host} failed: ${String(lastErr)}`);
 }
 
+function when(d: any): string {
+  return d.live && d.window_to ? `in the last ${d.window_min} min (to ${String(d.window_to).slice(11, 16)} UTC)` : `on ${d.date}`;
+}
+
 export function describeEvent(e: JamEvent): string {
   const d = e.data as any;
   switch (e.name) {
     case "jamming.threshold_crossed":
-      return `:red_circle: GPS interference over threshold in *${d.watch_name}* on ${d.date}: ${d.hexes_over} hexes above ${d.threshold_pct}% bad aircraft (area ${d.area_bad_pct}%, worst ${d.worst_hex?.bad_pct}%).`;
+      return `:red_circle: GPS interference over threshold in *${d.watch_name}* ${when(d)}: ${d.hexes_over} hexes above ${d.threshold_pct}% bad aircraft (area ${d.area_bad_pct}%, worst ${d.worst_hex?.bad_pct}%).`;
     case "jamming.cleared":
-      return `:large_green_circle: GPS interference cleared in *${d.watch_name}* on ${d.date} (area ${d.area_bad_pct}%).`;
+      return `:large_green_circle: GPS interference cleared in *${d.watch_name}* ${when(d)} (area ${d.area_bad_pct}%).`;
     case "jamming.new_hotspot":
-      return `:warning: New GPS interference hotspot near ${d.lat}, ${d.lon}${d.region ? ` (${d.region})` : ""}: ${d.hexes} hexes, ${d.high_hexes} high, max ${d.max_bad_pct}% bad aircraft. First seen ${d.first_seen}.`;
+      return `:warning: New GPS interference hotspot near ${d.lat}, ${d.lon}${d.region ? ` (${d.region})` : ""}: ${d.hexes} hexes, ${d.high_hexes} high, max ${d.max_bad_pct}% bad aircraft${d.live ? ` ${when(d)}` : ""}. First seen ${d.first_seen}.`;
     case "data.feed_stale":
       return `:hourglass: GPS interference feed is stale: latest day ${d.latest_date}, ${d.hours_since_day_end} h since it ended.`;
     default:

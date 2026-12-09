@@ -20,6 +20,12 @@
 //   H3_RES=4             NACP_BAD_BELOW=8    COUNT_LOST_POSITION=1
 //   ADSB_DB=./data/adsb.sqlite   RETENTION_DAYS=60   INCLUDE_TODAY=1
 //   ADSB_SWEEPS=0        stop after N sweeps (tests); 0 = run forever
+//   LIVE_RETENTION_MIN=360  minutes of per-sweep observations kept for the live window (/v1/live)
+//
+// Besides the per-day table, every sweep is also kept with its timestamp for
+// LIVE_RETENTION_MIN minutes. /v1/live aggregates the last N minutes the same
+// way (an aircraft is "bad" in a cell if any of its reports there in the window
+// had low NACp), so clients can show what is happening now, not the whole day.
 
 import fs from "node:fs";
 import path from "node:path";
@@ -47,6 +53,7 @@ const RETENTION_DAYS = Number(env.RETENTION_DAYS || 60);
 const INCLUDE_TODAY = env.INCLUDE_TODAY !== "0";
 const MAX_SWEEPS = Number(env.ADSB_SWEEPS || 0);
 const DB_PATH = path.resolve(env.ADSB_DB || "./data/adsb.sqlite");
+const LIVE_RETENTION_MIN = Number(env.LIVE_RETENTION_MIN || 360);
 
 // ---------------------------------------------------------------- query grid
 
@@ -98,9 +105,14 @@ CREATE TABLE IF NOT EXISTS obs (
   bad INTEGER NOT NULL, n INTEGER NOT NULL DEFAULT 1,
   PRIMARY KEY (date, h3, icao)
 ) WITHOUT ROWID;
-CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT);`);
+CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT);
+CREATE TABLE IF NOT EXISTS live_obs (
+  ts INTEGER NOT NULL, h3 TEXT NOT NULL, icao TEXT NOT NULL, bad INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS live_obs_ts ON live_obs(ts);`);
 const upsert = db.prepare(`INSERT INTO obs (date, h3, icao, bad, n) VALUES (?, ?, ?, ?, 1)
   ON CONFLICT(date, h3, icao) DO UPDATE SET bad = MAX(bad, excluded.bad), n = n + 1`);
+const insertLive = db.prepare(`INSERT INTO live_obs (ts, h3, icao, bad) VALUES (?, ?, ?, ?)`);
 const setMeta = db.prepare(`INSERT OR REPLACE INTO meta (k, v) VALUES (?, ?)`);
 const getMeta = (k) => db.prepare(`SELECT v FROM meta WHERE k = ?`).get(k)?.v ?? null;
 
@@ -129,6 +141,21 @@ function hexHistory(h3, from, to) {
     .prepare(`SELECT date, SUM(bad = 0) AS good, SUM(bad) AS bad, SUM(n) AS n FROM obs WHERE h3 = ? AND date >= ? AND date <= ? GROUP BY date ORDER BY date`)
     .all(h3, from, to)
     .map((r) => makeRow(h3, Number(r.good), Number(r.bad), r.date, Number(r.n)));
+}
+
+/** Hexes for the last windowMin minutes of sweeps. */
+function liveRows(windowMin) {
+  const to = Date.now();
+  const from = to - windowMin * 60_000;
+  const date = new Date(to).toISOString().slice(0, 10);
+  const rows = db
+    .prepare(`SELECT h3, SUM(b = 0) AS good, SUM(b) AS bad, SUM(n) AS n
+      FROM (SELECT h3, icao, MAX(bad) AS b, COUNT(*) AS n FROM live_obs WHERE ts >= ? GROUP BY h3, icao)
+      GROUP BY h3`)
+    .all(from)
+    .map((r) => makeRow(r.h3, Number(r.good), Number(r.bad), date, Number(r.n)));
+  const sweeps = Number(db.prepare(`SELECT COUNT(DISTINCT ts) AS s FROM live_obs WHERE ts >= ?`).get(from).s);
+  return { from: new Date(from).toISOString(), to: new Date(to).toISOString(), sweeps, rows };
 }
 
 // ---------------------------------------------------------------- collector
@@ -174,6 +201,7 @@ async function fetchPoint(lat, lon) {
 async function sweep() {
   stats.last_sweep_started = new Date().toISOString();
   const date = today();
+  const sweepTs = Date.now(); // live_obs rows carry their sweep's start time
   const seen = new Set(); // icao|h3 already counted in this sweep (overlapping circles)
   let aircraft = 0, errors = 0;
   for (const [lat, lon] of POINTS) {
@@ -189,6 +217,7 @@ async function sweep() {
         if (seen.has(key)) continue;
         seen.add(key);
         upsert.run(date, h3, String(ac.hex).toLowerCase(), c[2]);
+        insertLive.run(sweepTs, h3, String(ac.hex).toLowerCase(), c[2]);
         aircraft++;
       }
       db.exec("COMMIT");
@@ -201,6 +230,7 @@ async function sweep() {
     if (wait > 0) await sleep(wait);
   }
   db.prepare(`DELETE FROM obs WHERE date < ?`).run(new Date(Date.now() - RETENTION_DAYS * 86_400_000).toISOString().slice(0, 10));
+  db.prepare(`DELETE FROM live_obs WHERE ts < ?`).run(Date.now() - LIVE_RETENTION_MIN * 60_000);
   dayCache.delete(date);
   stats.sweeps++;
   stats.last_sweep_finished = new Date().toISOString();
@@ -228,6 +258,7 @@ if (import.meta.url === `file://${process.argv[1]}`) {
       dates: datesWithData,
       day: dayRows,
       history: hexHistory,
+      live: liveRows,
       status: () => ({
         source: `adsb:${new URL(TEMPLATE).host}`,
         resolution: RES,
@@ -237,6 +268,7 @@ if (import.meta.url === `file://${process.argv[1]}`) {
         nacp_bad_below: NACP_BAD_BELOW,
         query_points: POINTS.length,
         collector: stats,
+        live: { available: true, max_window_min: LIVE_RETENTION_MIN, sweep_every_s: SWEEP_EVERY_S },
       }),
     },
     { port: PORT, apiKey: env.FEED_API_KEY || "", label: "adsb" }
