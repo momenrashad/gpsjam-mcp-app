@@ -1,5 +1,5 @@
 /** Jamming map: deck.gl H3HexagonLayer on MapLibre, with route and hotspot overlays. */
-import { ThemeProvider, useCallTool, useToolContext, useViewTheme } from "mcp-use/react";
+import { ThemeProvider, useCallTool, useDisplayMode, useToolContext, useViewTheme } from "mcp-use/react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import maplibregl from "maplibre-gl";
 import "maplibre-gl/dist/maplibre-gl.css";
@@ -9,6 +9,7 @@ import { H3HexagonLayer } from "@deck.gl/geo-layers";
 import { GeoJsonLayer, LineLayer, ScatterplotLayer, TextLayer } from "@deck.gl/layers";
 import { feature } from "topojson-client";
 import countriesTopo from "world-atlas/countries-50m.json" with { type: "json" };
+import { useMapTools } from "./tools.js";
 import "./view.css";
 
 type Level = "low" | "medium" | "high";
@@ -450,18 +451,42 @@ export default function JamMap() {
   }, [shown, reload]);
   const [selected, setSelected] = useState<Hex | undefined>();
   const history = useCallTool("hex_history" as any) as any;
+  // While a drawing tool is active, map clicks belong to the tool, not to hex history.
+  const toolBusy = useRef(false);
   const pick = useMemo(
     () => (h: Hex) => {
+      if (toolBusy.current) return;
       setSelected(h);
       history.callTool({ h3: h.h3, days: 30 }).catch(() => {});
     },
     // eslint-disable-next-line react-hooks/exhaustive-deps
     []
   );
-  const layers = useLayers(shown, selected?.h3, pick, dark);
+  const baseLayers = useLayers(shown, selected?.h3, pick, dark);
   const container = useRef<HTMLDivElement>(null);
   const overlay = useRef<{ setProps: (p: any) => void } | null>(null);
   const [engine, setEngine] = useState<"maplibre" | "deck" | undefined>();
+  const mapRef = useRef<maplibregl.Map | undefined>(undefined);
+  const fitRef = useRef<(b: [number, number, number, number]) => void>(() => {});
+  const display = useDisplayMode();
+  const tools = useMapTools({
+    hexes: shown?.hexes ?? [],
+    initialPolygon: typeof shown?.request?.polygon === "string" ? shown.request.polygon : undefined,
+    forecast: !!shown?.forecast,
+    onShowResult: (r) => {
+      setFresh(r as MapData);
+      fitRef.current(fitView(r as MapData));
+    },
+    onFit: (b) => fitRef.current(b),
+  });
+  toolBusy.current = tools.busy;
+  const layers = useMemo(() => [...baseLayers, ...tools.layers], [baseLayers, tools.layers]);
+  useEffect(() => {
+    const m = mapRef.current;
+    if (!m) return;
+    if (tools.busy) m.doubleClickZoom.disable();
+    else m.doubleClickZoom.enable();
+  }, [tools.busy, engine]);
 
   useEffect(() => {
     if (!data || !container.current) return;
@@ -490,11 +515,15 @@ export default function JamMap() {
         height: "100%",
         views: new MapView({ repeat: false }),
         initialViewState: { longitude: fit.longitude, latitude: fit.latitude, zoom: fit.zoom },
-        controller: true,
+        controller: { doubleClickZoom: false },
         layers: [...base, ...layers.map((l) => l.clone({}))],
         getTooltip: tooltip,
       });
-      overlay.current = { setProps: (p: any) => deck!.setProps({ layers: [...base, ...(p.layers ?? [])] }) };
+      overlay.current = { setProps: (p: any) => deck!.setProps({ ...p, layers: [...base, ...(p.layers ?? [])] }) };
+      fitRef.current = (b) => {
+        const v = new WebMercatorViewport({ width: el.clientWidth || 600, height: el.clientHeight || 400 }).fitBounds([[b[0], b[1]], [b[2], b[3]]], { padding: 40 });
+        deck!.setProps({ initialViewState: { longitude: v.longitude, latitude: v.latitude, zoom: Math.min(v.zoom, 7) } });
+      };
       setEngine("deck");
     };
     try {
@@ -511,6 +540,8 @@ export default function JamMap() {
       const ov = new MapboxOverlay({ interleaved: false, layers, getTooltip: tooltip });
       map.addControl(ov as unknown as maplibregl.IControl);
       overlay.current = ov;
+      mapRef.current = map;
+      fitRef.current = (b) => map!.fitBounds([[b[0], b[1]], [b[2], b[3]]], { padding: 48, maxZoom: 7 });
       const timer = setTimeout(() => !map!.loaded() && fallback("load timeout"), 6000);
       map.on("load", () => { clearTimeout(timer); setEngine("maplibre"); });
       map.on("error", (e) => { if (!map!.loaded()) fallback(e.error); });
@@ -521,14 +552,15 @@ export default function JamMap() {
       try { map?.remove(); } catch { /* ignore */ }
       deck?.finalize();
       overlay.current = null;
+      mapRef.current = undefined;
     };
     // Re-create only when the result or theme changes; layer updates go through setProps.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [data, dark]);
 
   useEffect(() => {
-    overlay.current?.setProps({ layers });
-  }, [layers]);
+    overlay.current?.setProps({ layers, onClick: tools.onClick, onHover: tools.onHover });
+  }, [layers, tools.onClick, tools.onHover, engine]);
 
   if (ctx.status === "pending") return <ThemeProvider><div className="jm-shell jm-loading">Loading interference map…</div></ThemeProvider>;
   if (ctx.status === "error") return <ThemeProvider><div className="jm-shell jm-error">Could not load the map: {ctx.error.message}</div></ThemeProvider>;
@@ -538,7 +570,7 @@ export default function JamMap() {
 
   return (
     <ThemeProvider>
-      <div className={`jm-shell ${dark ? "dark" : ""}`}>
+      <div className={`jm-shell ${dark ? "dark" : ""} ${display.displayMode === "fullscreen" ? "full" : ""}`}>
         <header className="jm-head">
           <div>
             <h2>{d.title}</h2>
@@ -567,11 +599,19 @@ export default function JamMap() {
                 </button>
               </div>
             )}
+            {display.availableDisplayModes.includes("fullscreen") && (
+              <button type="button" className="jt-expand" onClick={() => void display.requestDisplayMode({ mode: display.displayMode === "fullscreen" ? "inline" : "fullscreen" }).catch(() => {})}>
+                {display.displayMode === "fullscreen" ? "Exit full screen" : "Full screen"}
+              </button>
+            )}
             {d.synthetic && <span className="jm-badge" title="Development feed: synthetic data, not real-world">Synthetic data</span>}
           </div>
         </header>
         <div className="jm-body">
-          <div className="jm-map" ref={container} role="img" aria-label={`Map of GPS interference hexes for ${d.area}`} />
+          <div className="jm-mapwrap">
+            <div className={`jm-map${tools.busy ? " drawing" : ""}`} ref={container} role="img" aria-label={`Map of GPS interference hexes for ${d.area}`} />
+            {tools.toolbar}
+          </div>
           <aside className="jm-side">
             <ul className="jm-legend" aria-label={d.forecast ? "Chance of medium or high interference" : "Levels: share of aircraft with bad GPS integrity"}>
               {(["high", "medium", "low"] as Level[]).map((l) => (
@@ -582,6 +622,7 @@ export default function JamMap() {
                 </li>
               ))}
             </ul>
+            {tools.panel}
             {d.route && (
               <section className="jm-card">
                 <h3>Route {d.route.names.join(" → ")}</h3>

@@ -44,6 +44,11 @@ func (s *Store) migrateExtras(ctx context.Context, conn *sql.Conn) error {
 			min_hexes INTEGER NOT NULL,
 			created_at TEXT NOT NULL
 		)`,
+		// Drawn geofence of a watch: JSON [[lon,lat],...]; absent for bbox watches.
+		`CREATE TABLE IF NOT EXISTS jam_watch_shape (
+			watch_id TEXT PRIMARY KEY,
+			polygon TEXT NOT NULL
+		)`,
 		`CREATE TABLE IF NOT EXISTS jam_watch_state (
 			watch_id TEXT PRIMARY KEY,
 			state TEXT NOT NULL,
