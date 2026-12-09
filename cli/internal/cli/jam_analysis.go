@@ -14,6 +14,7 @@
 package cli
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -155,6 +156,29 @@ func (a *jamArea) resolve(ctx context.Context, flags *rootFlags, db *store.Store
 	}
 	b, label, err := jamResolveArea(ctx, flags, db, a.region, a.bbox, a.watch)
 	return b, label, nil, err
+}
+
+// jamPrintLast prints out as JSON with key/value appended last, so a long
+// array (map hexes) does not push the summary out of a truncated read.
+func jamPrintLast(cmd *cobra.Command, out map[string]any, key string, value any) error {
+	head, err := json.Marshal(out)
+	if err != nil {
+		return err
+	}
+	tail, err := json.Marshal(map[string]any{key: value})
+	if err != nil {
+		return err
+	}
+	raw := append(append(head[:len(head)-1:len(head)-1], ','), tail[1:]...)
+	if len(head) == 2 { // empty map
+		raw = tail
+	}
+	var buf bytes.Buffer
+	if err := json.Indent(&buf, raw, "", "  "); err != nil {
+		return err
+	}
+	_, err = fmt.Fprintln(cmd.OutOrStdout(), buf.String())
+	return err
 }
 
 // ---------------------------------------------------------------- interference type
@@ -704,9 +728,8 @@ func newJamSourceEstimateCmd(flags *rootFlags) *cobra.Command {
 				ests[i].Rank = i + 1
 			}
 			out["sources"] = ests
-			out["hexes"] = hexes
 			out["caveat"] = jamCauseCaveat + " The estimate assumes one ground or sea-level transmitter per cluster and even traffic around it. Several transmitters, an airborne source, or spoofing (false positions) can move it far off."
-			return jamPrint(cmd, out)
+			return jamPrintLast(cmd, out, "hexes", hexes)
 		},
 	}
 	area.register(cmd, 300)
